@@ -27,7 +27,8 @@ RUN git config --global --add safe.directory '*' \
     make=4.4.1-2 \
     coreutils=9.7-3 \
     openssh-client=1:10.0p1-7 \
-    && curl -Lo /usr/local/bin/jq https://github.com/stedolan/jq/releases/download/jq-1.7.1/jq-linux-amd64 \
+    && JQ_ARCH="$(dpkg --print-architecture)" \
+    && curl -Lo /usr/local/bin/jq https://github.com/stedolan/jq/releases/download/jq-1.7.1/jq-linux-${JQ_ARCH} \
     && chmod +x /usr/local/bin/jq \
     && go install github.com/onsi/ginkgo/ginkgo@v1.16.0 \
     && go install github.com/onsi/gomega/...@v1.18.0 \
