@@ -1,6 +1,7 @@
 FROM debian:12-slim AS kubectl-downloader
 RUN apt-get update && apt-get install -y curl ca-certificates \
- && curl -LO "https://dl.k8s.io/release/v1.31.1/bin/linux/amd64/kubectl" \
+ && KUBECTL_ARCH="$(dpkg --print-architecture)" \
+ && curl -LO "https://dl.k8s.io/release/v1.31.1/bin/linux/${KUBECTL_ARCH}/kubectl" \
  && chmod +x kubectl
 
 FROM gcr.io/distroless/static-debian12:nonroot
