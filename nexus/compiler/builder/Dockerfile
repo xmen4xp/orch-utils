@@ -21,12 +21,13 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # hadolint ignore=DL3008
 RUN git config --global --add safe.directory '*' \
     && echo "deb http://deb.debian.org/debian unstable main" | tee -a /etc/apt/sources.list.d/unstable.list \
+    && printf 'Package: *\nPin: release a=unstable\nPin-Priority: 100\n' > /etc/apt/preferences.d/unstable \
     && apt-get update \
     && apt-get install -y --no-install-recommends -t unstable wget \
     && apt-get install -y --no-install-recommends \
-    make=4.4.1-2 \
-    coreutils=9.7-3 \
-    openssh-client=1:10.0p1-7 \
+    make \
+    coreutils \
+    openssh-client \
     && JQ_ARCH="$(dpkg --print-architecture)" \
     && curl -Lo /usr/local/bin/jq https://github.com/stedolan/jq/releases/download/jq-1.7.1/jq-linux-${JQ_ARCH} \
     && chmod +x /usr/local/bin/jq \
