@@ -60,7 +60,7 @@ var _ = Describe("Template renderers tests", func() {
 		graphqlQueries := parser.ParseGraphqlQuerySpecs(pkgs)
 		graph, _, _ := parser.ParseDSLNodes(exampleDSLPath, baseGroupName, pkgs, graphqlQueries)
 		parentsMap = parser.CreateParentsMap(graph)
-		Expect(parentsMap).To(HaveLen(14))
+		Expect(parentsMap).To(HaveLen(15))
 
 		methods, codes = rest.ParseResponses(pkgs)
 		gql.BaseImportPath = crdModulePath
@@ -196,7 +196,7 @@ var _ = Describe("Template renderers tests", func() {
 			cfgDelete := funcBody(src, "DeleteConfigByName")
 			Expect(cfgDelete).To(ContainSubstring("blockingDeferredDescendant("))
 			Expect(cfgDelete).To(ContainSubstring("cannot be deleted as"))
-			Expect(cfgDelete).To(ContainSubstring("GetChildren("))
+			Expect(cfgDelete).To(ContainSubstring("childNamesConfigConfigGNS("))
 			Expect(cfgDelete).To(ContainSubstring("DeleteGnsByName"))
 
 			// A deferred-delete node must also get FinalizeDelete<Node>ByName, which cascades
@@ -226,6 +226,87 @@ var _ = Describe("Template renderers tests", func() {
 			Expect(src).To(ContainSubstring("dynamicClient.Resource(gvrForCrdName(childCRD)).List(ctx,"))
 			Expect(src).To(ContainSubstring("var crdHasDeferredDescendant"))
 			Expect(src).To(ContainSubstring("var crdHierarchy"))
+		})
+	})
+
+	When("the client reads from its informer cache", func() {
+		var src string
+
+		// funcBody returns the source of the generated function whose signature starts with sig
+		// (up to the next top-level func).
+		funcBody := func(sig string) string {
+			idx := strings.Index(src, sig)
+			ExpectWithOffset(1, idx).To(BeNumerically(">=", 0), "expected to find %q in the generated client", sig)
+			rest := src[idx:]
+			if end := strings.Index(rest[len("func "):], "\nfunc "); end >= 0 {
+				return rest[:end+len("func ")]
+			}
+			return rest
+		}
+
+		BeforeEach(func() {
+			clientsBytes, err := generator.RenderClientTemplate(baseGroupName, crdModulePath, pkgs, parentsMap)
+			Expect(err).NotTo(HaveOccurred())
+			formatted, err := format.Source(clientsBytes.Bytes())
+			Expect(err).NotTo(HaveOccurred())
+			src = string(formatted)
+		})
+
+		It("should expose HasSynced on the clientset and on every node's chainer", func() {
+			Expect(src).To(ContainSubstring("func (c *Clientset) HasSynced() bool {"))
+			Expect(src).To(ContainSubstring("func (c *Clientset) WaitForCacheSync(ctx context.Context, syncs ...func() bool) error {"))
+			Expect(strings.Count(src, "Chainer) HasSynced() bool {")).To(Equal(len(parentsMap)))
+			Expect(strings.Count(src, "Chainer) link(key string, informer cache.SharedIndexInformer) {")).To(Equal(len(parentsMap)))
+
+			// A type that is not subscribed must never report synced, and nothing subscribed
+			// must never report the client synced: the safe answer is "not yet".
+			Expect(funcBody("func (c *Clientset) HasSynced() bool {")).To(ContainSubstring("return subscribed && synced"))
+			Expect(funcBody("func (c *Clientset) WaitForCacheSync(")).To(ContainSubstring("ErrCacheNotSynced"))
+			Expect(funcBody("func (c *configConfigTsmV1Chainer) HasSynced() bool {")).To(ContainSubstring("return ok && s.(subscription).hasSynced()"))
+		})
+
+		It("should track the registration of every informer it starts", func() {
+			// Every path that creates an informer must go through link, so none is left
+			// without a registration whose HasSynced HasSynced can report.
+			Expect(strings.Count(src, "subscribe(key, informer)")).To(Equal(strings.Count(src, "c.link(key, informer)") + strings.Count(src, "chainer.link(key, informer)")))
+			// A root node has no parent to link to, so it gets a no-op handler just for the
+			// registration; a child gets the parent/child cache handlers.
+			Expect(funcBody("func (c *rootRootTsmV1Chainer) link(")).To(ContainSubstring("informer.AddEventHandler("))
+			child := funcBody("func (c *configConfigTsmV1Chainer) link(")
+			Expect(child).To(ContainSubstring("c.RegisterAddCallback(c.addCallback)"))
+			Expect(child).To(ContainSubstring("setSyncRegistration(key, reg)"))
+		})
+
+		It("should not serve a cold cache as if it were complete", func() {
+			// Until a type's informer has synced, lists go to the server...
+			Expect(funcBody("func (group *ConfigTsmV1) ListConfigs(")).To(ContainSubstring("ok && s.(subscription).hasSynced()"))
+
+			// ...a named child lookup does not trust a missing cache entry, and reports
+			// ChildNotFound only when the server agrees...
+			getFooExample := funcBody("func (obj *ConfigConfig) GetFooExample(")
+			Expect(getFooExample).To(ContainSubstring("cold := cacheCold(\"footypeabcs.config.tsm.tanzu.vmware.com\")"))
+			Expect(getFooExample).To(ContainSubstring("!cold && IsChildExists("))
+			Expect(getFooExample).To(ContainSubstring("cold && errors.IsNotFound(err)"))
+
+			// ...children are listed from the server, and a failure is an error, never an
+			// empty result...
+			getAll := funcBody("func (obj *ConfigConfig) GetAllFooExample(")
+			Expect(getAll).To(ContainSubstring("cacheCold("))
+			Expect(getAll).To(ContainSubstring("serverChildrenConfigConfigFooExample("))
+			Expect(funcBody("func (obj *ConfigConfig) GetAllFooExampleIter(")).To(ContainSubstring("result.err = err"))
+			Expect(funcBody("func (n *ConfigConfigFooExample) Next(")).To(ContainSubstring("return nil, n.err"))
+			Expect(funcBody("func (c *Clientset) serverChildrenConfigConfigFooExample(")).To(ContainSubstring("ErrCacheNotSynced"))
+
+			// ...and a cascade delete or finalize never decides a node has no children from a
+			// cold cache.
+			for _, sig := range []string{"func (group *ConfigTsmV1) DeleteConfigByName(", "func (group *GnsTsmV1) FinalizeDeleteGnsByName("} {
+				body := funcBody(sig)
+				if strings.Contains(sig, "DeleteConfigByName") {
+					Expect(body).To(ContainSubstring("childNamesConfigConfigGNS("))
+				}
+				Expect(body).NotTo(ContainSubstring("GetChildren("))
+			}
+			Expect(funcBody("func (c *Clientset) childNamesConfigConfigGNS(")).To(ContainSubstring("if !cacheCold("))
 		})
 	})
 

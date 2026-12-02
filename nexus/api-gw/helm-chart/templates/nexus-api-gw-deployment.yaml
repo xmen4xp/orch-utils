@@ -54,6 +54,17 @@ spec:
             - name: http
               containerPort: {{ .Values.config.server.httpPort | default 80 }}
               protocol: TCP
+          {{- if .Values.config.enableNexusRuntime }}
+          # Ready once the datamodels, CRDs and extension APIs that existed at startup have been
+          # reconciled and their routes are registered, so "Available" means the APIs are served.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 3
+          {{- end }}
           volumeMounts:
             - name: config
               mountPath: /config/api-gw-config

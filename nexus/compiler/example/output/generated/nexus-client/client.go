@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	k8slabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	types "k8s.io/apimachinery/pkg/types"
@@ -86,6 +87,93 @@ type subscription struct {
 	informer          cache.SharedIndexInformer
 	stop              chan struct{}
 	WriteCacheObjects *sync.Map
+	// synced tracks the registration of the client's own handler for this type, which records
+	// every object in the parent/child cache. Its HasSynced is what HasSynced reports.
+	synced *syncState
+}
+
+// syncState holds the registration whose HasSynced says the informer's initial list has been
+// delivered to, and processed by, the client's own handler for a type.
+type syncState struct {
+	mu  sync.RWMutex
+	reg cache.ResourceEventHandlerRegistration
+}
+
+func (s *syncState) set(reg cache.ResourceEventHandlerRegistration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reg = reg
+}
+
+func (s *syncState) hasSynced() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.reg != nil && s.reg.HasSynced()
+}
+
+// hasSynced reports whether the type's informer has listed every existing object and the client
+// has recorded each in the parent/child cache. Like client-go's HasSynced, once true it stays true.
+func (s subscription) hasSynced() bool {
+	return s.synced.hasSynced()
+}
+
+// setSyncRegistration records the registration that tracks the initial sync of the type key.
+func setSyncRegistration(key string, reg cache.ResourceEventHandlerRegistration) {
+	if s, ok := subscriptionMap.Load(key); ok {
+		s.(subscription).synced.set(reg)
+	}
+}
+
+// cacheCold reports whether crdName is subscribed but its informer has not finished the initial
+// list. Reads that consult the cache (lists, parent/child lookups) are incomplete in that window and
+// must not treat "not in the cache" as "not on the server". A type that is not subscribed is not
+// cold: it has no cache to wait for.
+func cacheCold(crdName string) bool {
+	s, ok := subscriptionMap.Load(crdName)
+	return ok && !s.(subscription).hasSynced()
+}
+
+// HasSynced reports whether every type this process has subscribed to has synced (see
+// <Node>Chainer.HasSynced). It is false when nothing is subscribed, so a caller that forgot to
+// subscribe is never told the cache is complete. The subscriptions are process-wide.
+func (c *Clientset) HasSynced() bool {
+	subscribed := false
+	synced := true
+	subscriptionMap.Range(func(_, v interface{}) bool {
+		subscribed = true
+		if !v.(subscription).hasSynced() {
+			synced = false
+			return false
+		}
+		return true
+	})
+	return subscribed && synced
+}
+
+// WaitForCacheSync blocks until every given sync func returns true or ctx is done, like client-go's
+// cache.WaitForCacheSync. Pass the HasSynced method values of the chainers you depend on, for
+// example client.HdaiDM().Organizations("*").Projects("*").HasSynced. With none, it waits for every
+// type subscribed when it is called. Start garbage collection and other work that treats a missing
+// object as deleted only after it returns nil. On failure it returns an error wrapping
+// ErrCacheNotSynced.
+func (c *Clientset) WaitForCacheSync(ctx context.Context, syncs ...func() bool) error {
+	informerSynced := make([]cache.InformerSynced, 0, len(syncs))
+	for _, synced := range syncs {
+		informerSynced = append(informerSynced, synced)
+	}
+	if len(syncs) == 0 {
+		subscriptionMap.Range(func(_, v interface{}) bool {
+			informerSynced = append(informerSynced, v.(subscription).hasSynced)
+			return true
+		})
+		if len(informerSynced) == 0 {
+			return fmt.Errorf("%w: no types are subscribed", ErrCacheNotSynced)
+		}
+	}
+	if !cache.WaitForCacheSync(ctx.Done(), informerSynced...) {
+		return fmt.Errorf("%w: %w", ErrCacheNotSynced, ctx.Err())
+	}
+	return nil
 }
 
 // subscriptionMap will store crd string as key and value as subscription type,
@@ -97,6 +185,7 @@ func subscribe(key string, informer cache.SharedIndexInformer) {
 		informer:          informer,
 		stop:              make(chan struct{}),
 		WriteCacheObjects: &sync.Map{},
+		synced:            &syncState{},
 	}
 	go s.informer.Run(s.stop)
 	subscriptionMap.Store(key, s)
@@ -110,6 +199,10 @@ func (c *Clientset) SubscribeAll() {
 		informer := informerroottsmtanzuvmwarecomv1.NewRootInformer(c.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
 
+		chainer := rootRootTsmV1Chainer{
+			client: c,
+		}
+		chainer.link(key, informer)
 	}
 
 	key = "configs.config.tsm.tanzu.vmware.com"
@@ -120,9 +213,7 @@ func (c *Clientset) SubscribeAll() {
 		chainer := configConfigTsmV1Chainer{
 			client: c,
 		}
-		chainer.RegisterAddCallback(chainer.addCallback)
-		chainer.RegisterDeleteCallback(chainer.deleteCallback)
-
+		chainer.link(key, informer)
 	}
 
 	key = "footypeabcs.config.tsm.tanzu.vmware.com"
@@ -133,9 +224,7 @@ func (c *Clientset) SubscribeAll() {
 		chainer := footypeabcConfigTsmV1Chainer{
 			client: c,
 		}
-		chainer.RegisterAddCallback(chainer.addCallback)
-		chainer.RegisterDeleteCallback(chainer.deleteCallback)
-
+		chainer.link(key, informer)
 	}
 
 	key = "domains.config.tsm.tanzu.vmware.com"
@@ -146,9 +235,7 @@ func (c *Clientset) SubscribeAll() {
 		chainer := domainConfigTsmV1Chainer{
 			client: c,
 		}
-		chainer.RegisterAddCallback(chainer.addCallback)
-		chainer.RegisterDeleteCallback(chainer.deleteCallback)
-
+		chainer.link(key, informer)
 	}
 
 	key = "foos.gns.tsm.tanzu.vmware.com"
@@ -159,9 +246,7 @@ func (c *Clientset) SubscribeAll() {
 		chainer := fooGnsTsmV1Chainer{
 			client: c,
 		}
-		chainer.RegisterAddCallback(chainer.addCallback)
-		chainer.RegisterDeleteCallback(chainer.deleteCallback)
-
+		chainer.link(key, informer)
 	}
 
 	key = "gnses.gns.tsm.tanzu.vmware.com"
@@ -172,9 +257,7 @@ func (c *Clientset) SubscribeAll() {
 		chainer := gnsGnsTsmV1Chainer{
 			client: c,
 		}
-		chainer.RegisterAddCallback(chainer.addCallback)
-		chainer.RegisterDeleteCallback(chainer.deleteCallback)
-
+		chainer.link(key, informer)
 	}
 
 	key = "barchilds.gns.tsm.tanzu.vmware.com"
@@ -185,9 +268,7 @@ func (c *Clientset) SubscribeAll() {
 		chainer := barchildGnsTsmV1Chainer{
 			client: c,
 		}
-		chainer.RegisterAddCallback(chainer.addCallback)
-		chainer.RegisterDeleteCallback(chainer.deleteCallback)
-
+		chainer.link(key, informer)
 	}
 
 	key = "ignorechilds.gns.tsm.tanzu.vmware.com"
@@ -198,9 +279,7 @@ func (c *Clientset) SubscribeAll() {
 		chainer := ignorechildGnsTsmV1Chainer{
 			client: c,
 		}
-		chainer.RegisterAddCallback(chainer.addCallback)
-		chainer.RegisterDeleteCallback(chainer.deleteCallback)
-
+		chainer.link(key, informer)
 	}
 
 	key = "dnses.gns.tsm.tanzu.vmware.com"
@@ -211,9 +290,7 @@ func (c *Clientset) SubscribeAll() {
 		chainer := dnsGnsTsmV1Chainer{
 			client: c,
 		}
-		chainer.RegisterAddCallback(chainer.addCallback)
-		chainer.RegisterDeleteCallback(chainer.deleteCallback)
-
+		chainer.link(key, informer)
 	}
 
 	key = "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com"
@@ -224,9 +301,7 @@ func (c *Clientset) SubscribeAll() {
 		chainer := optionalparentpathparamOptionalparentpathparamTsmV1Chainer{
 			client: c,
 		}
-		chainer.RegisterAddCallback(chainer.addCallback)
-		chainer.RegisterDeleteCallback(chainer.deleteCallback)
-
+		chainer.link(key, informer)
 	}
 
 	key = "svcgroups.servicegroup.tsm.tanzu.vmware.com"
@@ -237,9 +312,7 @@ func (c *Clientset) SubscribeAll() {
 		chainer := svcgroupServicegroupTsmV1Chainer{
 			client: c,
 		}
-		chainer.RegisterAddCallback(chainer.addCallback)
-		chainer.RegisterDeleteCallback(chainer.deleteCallback)
-
+		chainer.link(key, informer)
 	}
 
 	key = "svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com"
@@ -250,9 +323,7 @@ func (c *Clientset) SubscribeAll() {
 		chainer := svcgrouplinkinfoServicegroupTsmV1Chainer{
 			client: c,
 		}
-		chainer.RegisterAddCallback(chainer.addCallback)
-		chainer.RegisterDeleteCallback(chainer.deleteCallback)
-
+		chainer.link(key, informer)
 	}
 
 	key = "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com"
@@ -263,9 +334,7 @@ func (c *Clientset) SubscribeAll() {
 		chainer := accesscontrolpolicyPolicypkgTsmV1Chainer{
 			client: c,
 		}
-		chainer.RegisterAddCallback(chainer.addCallback)
-		chainer.RegisterDeleteCallback(chainer.deleteCallback)
-
+		chainer.link(key, informer)
 	}
 
 	key = "acpconfigs.policypkg.tsm.tanzu.vmware.com"
@@ -276,9 +345,7 @@ func (c *Clientset) SubscribeAll() {
 		chainer := acpconfigPolicypkgTsmV1Chainer{
 			client: c,
 		}
-		chainer.RegisterAddCallback(chainer.addCallback)
-		chainer.RegisterDeleteCallback(chainer.deleteCallback)
-
+		chainer.link(key, informer)
 	}
 
 	key = "vmpolicies.policypkg.tsm.tanzu.vmware.com"
@@ -289,9 +356,7 @@ func (c *Clientset) SubscribeAll() {
 		chainer := vmpolicyPolicypkgTsmV1Chainer{
 			client: c,
 		}
-		chainer.RegisterAddCallback(chainer.addCallback)
-		chainer.RegisterDeleteCallback(chainer.deleteCallback)
-
+		chainer.link(key, informer)
 	}
 
 }
@@ -334,7 +399,10 @@ func NewForConfig(config *rest.Config) (*Clientset, error) {
 
 	client := &Clientset{}
 	client.baseClient = baseClient
-	client.DynamicClient, _ = dynamic.NewForConfig(config) // TBD: check and react for error
+	client.DynamicClient, err = dynamic.NewForConfig(config)
+	if err != nil {
+		return nil, err
+	}
 	client.rootTsmV1 = newRootTsmV1(client)
 	client.configTsmV1 = newConfigTsmV1(client)
 	client.gnsTsmV1 = newGnsTsmV1(client)
@@ -450,6 +518,178 @@ func newPolicypkgTsmV1(client *Clientset) *PolicypkgTsmV1 {
 	return &PolicypkgTsmV1{
 		client: client,
 	}
+}
+
+// deferredDeleteCRDs holds CRD types annotated nexus-deferred-delete, used by the pre-scan below
+// to identify descendant kinds that must not be cascaded through casually.
+var deferredDeleteCRDs = map[string]bool{
+	"gnses.gns.tsm.tanzu.vmware.com": true,
+}
+
+// childCRDs maps a CRD type to its immediate child CRD types (used to walk the hierarchy).
+var childCRDs = map[string][]string{
+	"roots.root.tsm.tanzu.vmware.com":                                       {"configs.config.tsm.tanzu.vmware.com"},
+	"configs.config.tsm.tanzu.vmware.com":                                   {"gnses.gns.tsm.tanzu.vmware.com", "dnses.gns.tsm.tanzu.vmware.com", "vmpolicies.policypkg.tsm.tanzu.vmware.com", "domains.config.tsm.tanzu.vmware.com", "footypeabcs.config.tsm.tanzu.vmware.com", "svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com"},
+	"footypeabcs.config.tsm.tanzu.vmware.com":                               {},
+	"domains.config.tsm.tanzu.vmware.com":                                   {},
+	"foos.gns.tsm.tanzu.vmware.com":                                         {},
+	"gnses.gns.tsm.tanzu.vmware.com":                                        {"svcgroups.servicegroup.tsm.tanzu.vmware.com", "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", "barchilds.gns.tsm.tanzu.vmware.com", "ignorechilds.gns.tsm.tanzu.vmware.com", "foos.gns.tsm.tanzu.vmware.com", "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com"},
+	"barchilds.gns.tsm.tanzu.vmware.com":                                    {},
+	"ignorechilds.gns.tsm.tanzu.vmware.com":                                 {},
+	"dnses.gns.tsm.tanzu.vmware.com":                                        {},
+	"optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com": {},
+	"svcgroups.servicegroup.tsm.tanzu.vmware.com":                           {},
+	"svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com":                   {},
+	"accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com":                  {"acpconfigs.policypkg.tsm.tanzu.vmware.com"},
+	"acpconfigs.policypkg.tsm.tanzu.vmware.com":                             {},
+	"vmpolicies.policypkg.tsm.tanzu.vmware.com":                             {},
+}
+
+// crdHierarchy maps a CRD type to the ordered list of ancestor label keys on its own objects
+// (e.g. org, project, ...), used to build a label selector that scopes a List to one specific
+// parent instance's children -- the same selector api-gw's cascade uses.
+var crdHierarchy = map[string][]string{
+	"roots.root.tsm.tanzu.vmware.com":                                       {},
+	"configs.config.tsm.tanzu.vmware.com":                                   {"roots.root.tsm.tanzu.vmware.com"},
+	"footypeabcs.config.tsm.tanzu.vmware.com":                               {"roots.root.tsm.tanzu.vmware.com", "configs.config.tsm.tanzu.vmware.com"},
+	"domains.config.tsm.tanzu.vmware.com":                                   {"roots.root.tsm.tanzu.vmware.com", "configs.config.tsm.tanzu.vmware.com"},
+	"foos.gns.tsm.tanzu.vmware.com":                                         {"roots.root.tsm.tanzu.vmware.com", "configs.config.tsm.tanzu.vmware.com", "gnses.gns.tsm.tanzu.vmware.com"},
+	"gnses.gns.tsm.tanzu.vmware.com":                                        {"roots.root.tsm.tanzu.vmware.com", "configs.config.tsm.tanzu.vmware.com"},
+	"barchilds.gns.tsm.tanzu.vmware.com":                                    {"roots.root.tsm.tanzu.vmware.com", "configs.config.tsm.tanzu.vmware.com", "gnses.gns.tsm.tanzu.vmware.com"},
+	"ignorechilds.gns.tsm.tanzu.vmware.com":                                 {"roots.root.tsm.tanzu.vmware.com", "configs.config.tsm.tanzu.vmware.com", "gnses.gns.tsm.tanzu.vmware.com"},
+	"dnses.gns.tsm.tanzu.vmware.com":                                        {"roots.root.tsm.tanzu.vmware.com", "configs.config.tsm.tanzu.vmware.com"},
+	"optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com": {"roots.root.tsm.tanzu.vmware.com", "configs.config.tsm.tanzu.vmware.com", "gnses.gns.tsm.tanzu.vmware.com"},
+	"svcgroups.servicegroup.tsm.tanzu.vmware.com":                           {"roots.root.tsm.tanzu.vmware.com", "configs.config.tsm.tanzu.vmware.com", "gnses.gns.tsm.tanzu.vmware.com"},
+	"svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com":                   {"roots.root.tsm.tanzu.vmware.com", "configs.config.tsm.tanzu.vmware.com"},
+	"accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com":                  {"roots.root.tsm.tanzu.vmware.com", "configs.config.tsm.tanzu.vmware.com", "gnses.gns.tsm.tanzu.vmware.com"},
+	"acpconfigs.policypkg.tsm.tanzu.vmware.com":                             {"roots.root.tsm.tanzu.vmware.com", "configs.config.tsm.tanzu.vmware.com", "gnses.gns.tsm.tanzu.vmware.com", "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com"},
+	"vmpolicies.policypkg.tsm.tanzu.vmware.com":                             {"roots.root.tsm.tanzu.vmware.com", "configs.config.tsm.tanzu.vmware.com"},
+}
+
+// crdHasDeferredDescendant precomputes, per CRD type, whether any deferred-delete kind exists
+// anywhere in its declared subtree at all (regardless of live instances) -- so
+// blockingDeferredDescendant can skip walking (and Listing) branches that could never contain a
+// blocker, rather than visiting every node at every depth on every delete.
+var crdHasDeferredDescendant = map[string]bool{}
+
+func init() {
+	var has func(crdName string, seen map[string]bool) bool
+	has = func(crdName string, seen map[string]bool) bool {
+		if seen[crdName] {
+			return false
+		}
+		seen[crdName] = true
+		for _, childCRD := range childCRDs[crdName] {
+			if deferredDeleteCRDs[childCRD] || has(childCRD, seen) {
+				return true
+			}
+		}
+		return false
+	}
+	for crdName := range childCRDs {
+		crdHasDeferredDescendant[crdName] = has(crdName, map[string]bool{})
+	}
+}
+
+// gvrForCrdName parses a CrdName (e.g. "spaces.spaces.hd.cisco.com", pluralResource + "." +
+// group) into its GroupVersionResource, for looking up a live instance via the dynamic client.
+func gvrForCrdName(crdName string) schema.GroupVersionResource {
+	parts := strings.Split(crdName, ".")
+	return schema.GroupVersionResource{
+		Group:    strings.Join(parts[1:], "."),
+		Version:  "v1",
+		Resource: parts[0],
+	}
+}
+
+// describeBlocker returns "<Kind> <display name>" for a live instance already fetched via the
+// dynamic client, e.g. "Space spaceA" -- a short, caller-facing identifier naming what's
+// blocking a delete without exposing internal hierarchy/routing details. Falls back to the
+// hashed name if the display name label is missing.
+func describeBlocker(obj unstructured.Unstructured) string {
+	displayName := obj.GetLabels()["nexus/display_name"]
+	if displayName == "" {
+		displayName = obj.GetName()
+	}
+	return obj.GetKind() + " " + displayName
+}
+
+// childListOptions builds the label selector that scopes a List of crdName's instances to only
+// those parented under the specific instance identified by parentLabels (that instance's own
+// hierarchy labels plus its own display name) -- the same selector api-gw's cascade uses, so an
+// in-cluster controller's view of "does a live instance exist" matches api-gw's exactly, instead
+// of depending on this client's local, subscription-populated children cache.
+func childListOptions(parentLabels map[string]string, parentCrdName string) (metav1.ListOptions, error) {
+	selector := k8slabels.Set{}
+	for _, ancestor := range crdHierarchy[parentCrdName] {
+		value := parentLabels[ancestor]
+		if value == "" {
+			return metav1.ListOptions{}, fmt.Errorf("cannot safely check children: missing hierarchy label %q", ancestor)
+		}
+		selector[ancestor] = value
+	}
+	displayName := parentLabels["nexus/display_name"]
+	if displayName == "" {
+		return metav1.ListOptions{}, fmt.Errorf("cannot safely check children: missing hierarchy label %q", "nexus/display_name")
+	}
+	selector[parentCrdName] = displayName
+	return metav1.ListOptions{LabelSelector: k8slabels.SelectorFromSet(selector).String(), Limit: 1}, nil
+}
+
+// blockingDeferredDescendant recursively walks the descendant kinds of (crdName, name) -- the
+// object identified by (crdName, name) must already have been fetched as obj -- and returns
+// "<Kind> <display name>" for the first live instance found of any deferred-delete kind anywhere
+// below, or "" if none exists. It reads live data via the dynamic client (List, Limit: 1 per
+// kind), not this client's local children cache, so it sees every live instance regardless of
+// whether this process has subscribed to or created it. It's a read-only, all-or-nothing
+// pre-check -- run once, before any cascade begins -- so a blocking descendant anywhere in the
+// subtree is found before any sibling branch is touched. Presence alone blocks, regardless of
+// whether that instance itself currently has children: deleting a deferred-delete node is meant
+// to be a deliberate, explicit action, not an incidental side effect of deleting an ancestor.
+// This makes a non-deferred ancestor's delete atomic: either nothing in the subtree is blocked
+// and the whole cascade proceeds, or nothing is touched at all.
+func blockingDeferredDescendant(ctx context.Context, dynamicClient dynamic.Interface, crdName string, objLabels map[string]string) (string, error) {
+	if !crdHasDeferredDescendant[crdName] {
+		return "", nil
+	}
+	listOpts, err := childListOptions(objLabels, crdName)
+	if err != nil {
+		return "", err
+	}
+	for _, childCRD := range childCRDs[crdName] {
+		if deferredDeleteCRDs[childCRD] {
+			// A deferred-delete kind's own presence is all that matters -- Limit: 1 is enough.
+			list, err := dynamicClient.Resource(gvrForCrdName(childCRD)).List(ctx, listOpts)
+			if err != nil {
+				return "", err
+			}
+			if len(list.Items) > 0 {
+				return describeBlocker(list.Items[0]), nil
+			}
+			continue
+		}
+		if !crdHasDeferredDescendant[childCRD] {
+			continue
+		}
+		// childCRD isn't itself deferred-delete, but something further below it might be --
+		// recurse into each live instance (unbounded: need every one, not just the first).
+		unboundedOpts := listOpts
+		unboundedOpts.Limit = 0
+		list, err := dynamicClient.Resource(gvrForCrdName(childCRD)).List(ctx, unboundedOpts)
+		if err != nil {
+			return "", err
+		}
+		for _, child := range list.Items {
+			blocker, err := blockingDeferredDescendant(ctx, dynamicClient, childCRD, child.GetLabels())
+			if err != nil {
+				return "", err
+			}
+			if blocker != "" {
+				return blocker, nil
+			}
+		}
+	}
+	return "", nil
 }
 
 func (group *RootTsmV1) GetRootChildrenMap() map[string]baseroottsmtanzuvmwarecomv1.Child {
@@ -619,7 +859,17 @@ func (group *RootTsmV1) DeleteRootByName(ctx context.Context, hashedName string)
 		return err
 	}
 
-	for _, child := range GetChildren("roots.root.tsm.tanzu.vmware.com", hashedName, "configs.config.tsm.tanzu.vmware.com") {
+	if blocker, err := blockingDeferredDescendant(ctx, group.client.DynamicClient, "roots.root.tsm.tanzu.vmware.com", result.GetLabels()); err != nil {
+		return err
+	} else if blocker != "" {
+		return fmt.Errorf("cannot be deleted as %s exists", blocker)
+	}
+
+	ConfigChildren, err := group.client.childNamesRootRootConfig(ctx, hashedName, result.GetLabels())
+	if err != nil {
+		return err
+	}
+	for _, child := range ConfigChildren {
 		err := group.client.Config().DeleteConfigByName(ctx, child)
 		if err != nil && errors.IsNotFound(err) == false {
 			return err
@@ -662,6 +912,46 @@ func (group *RootTsmV1) DeleteRootByName(ctx context.Context, hashedName string)
 	// Get Parent Node and check if gvk present before patch
 
 	return nil
+}
+
+// serverChildrenRootRootConfig lists the Config children of a
+// RootRoot (whose labels are parentLabels) from the server, bypassing the cache. It
+// is the answer while the configs.config.tsm.tanzu.vmware.com informer has not finished its initial list, when the
+// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
+// cannot tell whether children exist, and must not assume they do not.
+func (c *Clientset) serverChildrenRootRootConfig(ctx context.Context,
+	parentLabels map[string]string) ([]baseconfigtsmtanzuvmwarecomv1.Config, error) {
+	opts, err := childListOptions(parentLabels, "roots.root.tsm.tanzu.vmware.com")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+	}
+	opts.Limit = 0
+	list, err := c.baseClient.ConfigTsmV1().Configs().List(ctx, opts)
+	if err != nil {
+		return nil, fmt.Errorf("%w: listing configs.config.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	}
+	return list.Items, nil
+}
+
+// childNamesRootRootConfig returns the hashed names of the Config children
+// of the RootRoot named hashedName (whose labels are parentLabels). Once the configs.config.tsm.tanzu.vmware.com
+// informer has synced they come from the parent/child cache; until then the cache may be missing
+// children, so the server is asked instead.
+func (c *Clientset) childNamesRootRootConfig(ctx context.Context,
+	hashedName string, parentLabels map[string]string) ([]string, error) {
+	if !cacheCold("configs.config.tsm.tanzu.vmware.com") {
+		return GetChildren("roots.root.tsm.tanzu.vmware.com", hashedName, "configs.config.tsm.tanzu.vmware.com"), nil
+	}
+	logger.Debugf("[childNames] configs.config.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
+	items, err := c.serverChildrenRootRootConfig(ctx, parentLabels)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(items))
+	for i := range items {
+		names = append(names, items[i].GetName())
+	}
+	return names, nil
 }
 
 // CreateRootByName creates object in the database without hashing the name.
@@ -841,7 +1131,9 @@ func (group *RootTsmV1) UpdateRootByName(ctx context.Context,
 func (group *RootTsmV1) ListRoots(ctx context.Context,
 	opts metav1.ListOptions) (result []*RootRoot, err error) {
 	key := "roots.root.tsm.tanzu.vmware.com"
-	if s, ok := subscriptionMap.Load(key); ok {
+	// Served from the cache only once it has synced; before that it would be empty or partial,
+	// so the server answers (honouring opts). The cache is not consulted for opts either way.
+	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
 		items := s.(subscription).informer.GetStore().List()
 		result = make([]*RootRoot, len(items))
 		for k, v := range items {
@@ -944,7 +1236,10 @@ func (c *Clientset) DeleteRootRoot(ctx context.Context) (err error) {
 // GetConfig returns child of given type
 func (obj *RootRoot) GetConfig(ctx context.Context) (
 	result *ConfigConfig, err error) {
-	children := GetChildren("roots.root.tsm.tanzu.vmware.com", obj.Name, "configs.config.tsm.tanzu.vmware.com")
+	children, err := obj.client.childNamesRootRootConfig(ctx, obj.Name, obj.GetLabels())
+	if err != nil {
+		return nil, err
+	}
 	if len(children) == 0 {
 		return nil, NewChildNotFound(obj.DisplayName(), "Root.Root", "Config")
 	}
@@ -984,7 +1279,10 @@ func (obj *RootRoot) AddConfig(ctx context.Context,
 // and parents names and deletes it.
 
 func (obj *RootRoot) DeleteConfig(ctx context.Context) (err error) {
-	children := GetChildren("roots.root.tsm.tanzu.vmware.com", obj.Name, "configs.config.tsm.tanzu.vmware.com")
+	children, err := obj.client.childNamesRootRootConfig(ctx, obj.Name, obj.GetLabels())
+	if err != nil {
+		return err
+	}
 	if len(children) > 1 {
 		logger.Panicf("[ DeleteConfig] Cannot have more than 1 unnamed link for object %s. Current children %d", obj.GetName(), len(children))
 	}
@@ -1016,8 +1314,37 @@ func (c *rootRootTsmV1Chainer) Subscribe() {
 	if _, ok := subscriptionMap.Load(key); !ok {
 		informer := informerroottsmtanzuvmwarecomv1.NewRootInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
+		c.link(key, informer)
 	}
+}
+
+// HasSynced reports whether this type's informer has listed every existing object and the
+// client has recorded each in its parent/child cache, so lookups of this type and of the
+// children of other types served from the cache are complete. It is false while the initial list
+// is pending and while the type is not subscribed; once true it stays true. Pass the method
+// value to Clientset.WaitForCacheSync, and gate anything that treats a missing object as deleted
+// on it.
+func (c *rootRootTsmV1Chainer) HasSynced() bool {
+	s, ok := subscriptionMap.Load("roots.root.tsm.tanzu.vmware.com")
+	return ok && s.(subscription).hasSynced()
+}
+
+// link registers the client's own handler for the type: it keeps the parent/child cache in step
+// with the informer, and its registration is what HasSynced reports. It is called once, when the
+// informer is created.
+func (c *rootRootTsmV1Chainer) link(key string, informer cache.SharedIndexInformer) {
+	var (
+		reg cache.ResourceEventHandlerRegistration
+		err error
+	)
+
+	reg, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{})
+
+	if err != nil {
+		logger.Errorf("[link] registering the cache handler for roots.root.tsm.tanzu.vmware.com failed: %v", err)
+		return
+	}
+	setSyncRegistration(key, reg)
 }
 
 func (c *rootRootTsmV1Chainer) Unsubscribe() {
@@ -1050,7 +1377,7 @@ func (c *rootRootTsmV1Chainer) RegisterEventHandler(addCB func(obj *RootRoot), u
 		fmt.Println("Informer doesn't exists for RootRoot, so creating a new one")
 		informer = informerroottsmtanzuvmwarecomv1.NewRootInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
+		c.link(key, informer)
 	}
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -1106,7 +1433,7 @@ func (c *rootRootTsmV1Chainer) RegisterAddCallback(cbfn func(obj *RootRoot)) (ca
 		fmt.Println("Informer doesn't exists for RootRoot, so creating a new one")
 		informer = informerroottsmtanzuvmwarecomv1.NewRootInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -1141,7 +1468,7 @@ func (c *rootRootTsmV1Chainer) RegisterUpdateCallback(cbfn func(oldObj, newObj *
 		fmt.Println("Informer doesn't exists for RootRoot, so creating a new one")
 		informer = informerroottsmtanzuvmwarecomv1.NewRootInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -1179,7 +1506,7 @@ func (c *rootRootTsmV1Chainer) RegisterDeleteCallback(cbfn func(obj *RootRoot)) 
 		fmt.Println("Informer doesn't exists for RootRoot, so creating a new one")
 		informer = informerroottsmtanzuvmwarecomv1.NewRootInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -1412,7 +1739,17 @@ func (group *ConfigTsmV1) DeleteConfigByName(ctx context.Context, hashedName str
 		return err
 	}
 
-	for _, child := range GetChildren("configs.config.tsm.tanzu.vmware.com", hashedName, "gnses.gns.tsm.tanzu.vmware.com") {
+	if blocker, err := blockingDeferredDescendant(ctx, group.client.DynamicClient, "configs.config.tsm.tanzu.vmware.com", result.GetLabels()); err != nil {
+		return err
+	} else if blocker != "" {
+		return fmt.Errorf("cannot be deleted as %s exists", blocker)
+	}
+
+	GNSChildren, err := group.client.childNamesConfigConfigGNS(ctx, hashedName, result.GetLabels())
+	if err != nil {
+		return err
+	}
+	for _, child := range GNSChildren {
 		err := group.client.Gns().DeleteGnsByName(ctx, child)
 		if err != nil && errors.IsNotFound(err) == false {
 			return err
@@ -1420,7 +1757,11 @@ func (group *ConfigTsmV1) DeleteConfigByName(ctx context.Context, hashedName str
 		RemoveChild("configs.config.tsm.tanzu.vmware.com", hashedName, "gnses.gns.tsm.tanzu.vmware.com", child)
 	}
 
-	for _, child := range GetChildren("configs.config.tsm.tanzu.vmware.com", hashedName, "dnses.gns.tsm.tanzu.vmware.com") {
+	DNSChildren, err := group.client.childNamesConfigConfigDNS(ctx, hashedName, result.GetLabels())
+	if err != nil {
+		return err
+	}
+	for _, child := range DNSChildren {
 		err := group.client.Gns().DeleteDnsByName(ctx, child)
 		if err != nil && errors.IsNotFound(err) == false {
 			return err
@@ -1428,7 +1769,11 @@ func (group *ConfigTsmV1) DeleteConfigByName(ctx context.Context, hashedName str
 		RemoveChild("configs.config.tsm.tanzu.vmware.com", hashedName, "dnses.gns.tsm.tanzu.vmware.com", child)
 	}
 
-	for _, child := range GetChildren("configs.config.tsm.tanzu.vmware.com", hashedName, "vmpolicies.policypkg.tsm.tanzu.vmware.com") {
+	VMPPoliciesChildren, err := group.client.childNamesConfigConfigVMPPolicies(ctx, hashedName, result.GetLabels())
+	if err != nil {
+		return err
+	}
+	for _, child := range VMPPoliciesChildren {
 		err := group.client.Policypkg().DeleteVMpolicyByName(ctx, child)
 		if err != nil && errors.IsNotFound(err) == false {
 			return err
@@ -1436,7 +1781,11 @@ func (group *ConfigTsmV1) DeleteConfigByName(ctx context.Context, hashedName str
 		RemoveChild("configs.config.tsm.tanzu.vmware.com", hashedName, "vmpolicies.policypkg.tsm.tanzu.vmware.com", child)
 	}
 
-	for _, child := range GetChildren("configs.config.tsm.tanzu.vmware.com", hashedName, "domains.config.tsm.tanzu.vmware.com") {
+	DomainChildren, err := group.client.childNamesConfigConfigDomain(ctx, hashedName, result.GetLabels())
+	if err != nil {
+		return err
+	}
+	for _, child := range DomainChildren {
 		err := group.client.Config().DeleteDomainByName(ctx, child)
 		if err != nil && errors.IsNotFound(err) == false {
 			return err
@@ -1444,7 +1793,11 @@ func (group *ConfigTsmV1) DeleteConfigByName(ctx context.Context, hashedName str
 		RemoveChild("configs.config.tsm.tanzu.vmware.com", hashedName, "domains.config.tsm.tanzu.vmware.com", child)
 	}
 
-	for _, child := range GetChildren("configs.config.tsm.tanzu.vmware.com", hashedName, "footypeabcs.config.tsm.tanzu.vmware.com") {
+	FooExampleChildren, err := group.client.childNamesConfigConfigFooExample(ctx, hashedName, result.GetLabels())
+	if err != nil {
+		return err
+	}
+	for _, child := range FooExampleChildren {
 		err := group.client.Config().DeleteFooTypeABCByName(ctx, child)
 		if err != nil && errors.IsNotFound(err) == false {
 			return err
@@ -1452,7 +1805,11 @@ func (group *ConfigTsmV1) DeleteConfigByName(ctx context.Context, hashedName str
 		RemoveChild("configs.config.tsm.tanzu.vmware.com", hashedName, "footypeabcs.config.tsm.tanzu.vmware.com", child)
 	}
 
-	for _, child := range GetChildren("configs.config.tsm.tanzu.vmware.com", hashedName, "svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com") {
+	SvcGrpInfoChildren, err := group.client.childNamesConfigConfigSvcGrpInfo(ctx, hashedName, result.GetLabels())
+	if err != nil {
+		return err
+	}
+	for _, child := range SvcGrpInfoChildren {
 		err := group.client.Servicegroup().DeleteSvcGroupLinkInfoByName(ctx, child)
 		if err != nil && errors.IsNotFound(err) == false {
 			return err
@@ -1514,6 +1871,246 @@ func (group *ConfigTsmV1) DeleteConfigByName(ctx context.Context, hashedName str
 	RemoveChild("roots.root.tsm.tanzu.vmware.com", parentName, "configs.config.tsm.tanzu.vmware.com", hashedName)
 
 	return nil
+}
+
+// serverChildrenConfigConfigGNS lists the GNS children of a
+// ConfigConfig (whose labels are parentLabels) from the server, bypassing the cache. It
+// is the answer while the gnses.gns.tsm.tanzu.vmware.com informer has not finished its initial list, when the
+// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
+// cannot tell whether children exist, and must not assume they do not.
+func (c *Clientset) serverChildrenConfigConfigGNS(ctx context.Context,
+	parentLabels map[string]string) ([]basegnstsmtanzuvmwarecomv1.Gns, error) {
+	opts, err := childListOptions(parentLabels, "configs.config.tsm.tanzu.vmware.com")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+	}
+	opts.Limit = 0
+	list, err := c.baseClient.GnsTsmV1().Gnses().List(ctx, opts)
+	if err != nil {
+		return nil, fmt.Errorf("%w: listing gnses.gns.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	}
+	return list.Items, nil
+}
+
+// childNamesConfigConfigGNS returns the hashed names of the GNS children
+// of the ConfigConfig named hashedName (whose labels are parentLabels). Once the gnses.gns.tsm.tanzu.vmware.com
+// informer has synced they come from the parent/child cache; until then the cache may be missing
+// children, so the server is asked instead.
+func (c *Clientset) childNamesConfigConfigGNS(ctx context.Context,
+	hashedName string, parentLabels map[string]string) ([]string, error) {
+	if !cacheCold("gnses.gns.tsm.tanzu.vmware.com") {
+		return GetChildren("configs.config.tsm.tanzu.vmware.com", hashedName, "gnses.gns.tsm.tanzu.vmware.com"), nil
+	}
+	logger.Debugf("[childNames] gnses.gns.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
+	items, err := c.serverChildrenConfigConfigGNS(ctx, parentLabels)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(items))
+	for i := range items {
+		names = append(names, items[i].GetName())
+	}
+	return names, nil
+}
+
+// serverChildrenConfigConfigDNS lists the DNS children of a
+// ConfigConfig (whose labels are parentLabels) from the server, bypassing the cache. It
+// is the answer while the dnses.gns.tsm.tanzu.vmware.com informer has not finished its initial list, when the
+// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
+// cannot tell whether children exist, and must not assume they do not.
+func (c *Clientset) serverChildrenConfigConfigDNS(ctx context.Context,
+	parentLabels map[string]string) ([]basegnstsmtanzuvmwarecomv1.Dns, error) {
+	opts, err := childListOptions(parentLabels, "configs.config.tsm.tanzu.vmware.com")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+	}
+	opts.Limit = 0
+	list, err := c.baseClient.GnsTsmV1().Dnses().List(ctx, opts)
+	if err != nil {
+		return nil, fmt.Errorf("%w: listing dnses.gns.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	}
+	return list.Items, nil
+}
+
+// childNamesConfigConfigDNS returns the hashed names of the DNS children
+// of the ConfigConfig named hashedName (whose labels are parentLabels). Once the dnses.gns.tsm.tanzu.vmware.com
+// informer has synced they come from the parent/child cache; until then the cache may be missing
+// children, so the server is asked instead.
+func (c *Clientset) childNamesConfigConfigDNS(ctx context.Context,
+	hashedName string, parentLabels map[string]string) ([]string, error) {
+	if !cacheCold("dnses.gns.tsm.tanzu.vmware.com") {
+		return GetChildren("configs.config.tsm.tanzu.vmware.com", hashedName, "dnses.gns.tsm.tanzu.vmware.com"), nil
+	}
+	logger.Debugf("[childNames] dnses.gns.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
+	items, err := c.serverChildrenConfigConfigDNS(ctx, parentLabels)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(items))
+	for i := range items {
+		names = append(names, items[i].GetName())
+	}
+	return names, nil
+}
+
+// serverChildrenConfigConfigVMPPolicies lists the VMPPolicies children of a
+// ConfigConfig (whose labels are parentLabels) from the server, bypassing the cache. It
+// is the answer while the vmpolicies.policypkg.tsm.tanzu.vmware.com informer has not finished its initial list, when the
+// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
+// cannot tell whether children exist, and must not assume they do not.
+func (c *Clientset) serverChildrenConfigConfigVMPPolicies(ctx context.Context,
+	parentLabels map[string]string) ([]basepolicypkgtsmtanzuvmwarecomv1.VMpolicy, error) {
+	opts, err := childListOptions(parentLabels, "configs.config.tsm.tanzu.vmware.com")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+	}
+	opts.Limit = 0
+	list, err := c.baseClient.PolicypkgTsmV1().VMpolicies().List(ctx, opts)
+	if err != nil {
+		return nil, fmt.Errorf("%w: listing vmpolicies.policypkg.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	}
+	return list.Items, nil
+}
+
+// childNamesConfigConfigVMPPolicies returns the hashed names of the VMPPolicies children
+// of the ConfigConfig named hashedName (whose labels are parentLabels). Once the vmpolicies.policypkg.tsm.tanzu.vmware.com
+// informer has synced they come from the parent/child cache; until then the cache may be missing
+// children, so the server is asked instead.
+func (c *Clientset) childNamesConfigConfigVMPPolicies(ctx context.Context,
+	hashedName string, parentLabels map[string]string) ([]string, error) {
+	if !cacheCold("vmpolicies.policypkg.tsm.tanzu.vmware.com") {
+		return GetChildren("configs.config.tsm.tanzu.vmware.com", hashedName, "vmpolicies.policypkg.tsm.tanzu.vmware.com"), nil
+	}
+	logger.Debugf("[childNames] vmpolicies.policypkg.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
+	items, err := c.serverChildrenConfigConfigVMPPolicies(ctx, parentLabels)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(items))
+	for i := range items {
+		names = append(names, items[i].GetName())
+	}
+	return names, nil
+}
+
+// serverChildrenConfigConfigDomain lists the Domain children of a
+// ConfigConfig (whose labels are parentLabels) from the server, bypassing the cache. It
+// is the answer while the domains.config.tsm.tanzu.vmware.com informer has not finished its initial list, when the
+// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
+// cannot tell whether children exist, and must not assume they do not.
+func (c *Clientset) serverChildrenConfigConfigDomain(ctx context.Context,
+	parentLabels map[string]string) ([]baseconfigtsmtanzuvmwarecomv1.Domain, error) {
+	opts, err := childListOptions(parentLabels, "configs.config.tsm.tanzu.vmware.com")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+	}
+	opts.Limit = 0
+	list, err := c.baseClient.ConfigTsmV1().Domains().List(ctx, opts)
+	if err != nil {
+		return nil, fmt.Errorf("%w: listing domains.config.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	}
+	return list.Items, nil
+}
+
+// childNamesConfigConfigDomain returns the hashed names of the Domain children
+// of the ConfigConfig named hashedName (whose labels are parentLabels). Once the domains.config.tsm.tanzu.vmware.com
+// informer has synced they come from the parent/child cache; until then the cache may be missing
+// children, so the server is asked instead.
+func (c *Clientset) childNamesConfigConfigDomain(ctx context.Context,
+	hashedName string, parentLabels map[string]string) ([]string, error) {
+	if !cacheCold("domains.config.tsm.tanzu.vmware.com") {
+		return GetChildren("configs.config.tsm.tanzu.vmware.com", hashedName, "domains.config.tsm.tanzu.vmware.com"), nil
+	}
+	logger.Debugf("[childNames] domains.config.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
+	items, err := c.serverChildrenConfigConfigDomain(ctx, parentLabels)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(items))
+	for i := range items {
+		names = append(names, items[i].GetName())
+	}
+	return names, nil
+}
+
+// serverChildrenConfigConfigFooExample lists the FooExample children of a
+// ConfigConfig (whose labels are parentLabels) from the server, bypassing the cache. It
+// is the answer while the footypeabcs.config.tsm.tanzu.vmware.com informer has not finished its initial list, when the
+// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
+// cannot tell whether children exist, and must not assume they do not.
+func (c *Clientset) serverChildrenConfigConfigFooExample(ctx context.Context,
+	parentLabels map[string]string) ([]baseconfigtsmtanzuvmwarecomv1.FooTypeABC, error) {
+	opts, err := childListOptions(parentLabels, "configs.config.tsm.tanzu.vmware.com")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+	}
+	opts.Limit = 0
+	list, err := c.baseClient.ConfigTsmV1().FooTypeABCs().List(ctx, opts)
+	if err != nil {
+		return nil, fmt.Errorf("%w: listing footypeabcs.config.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	}
+	return list.Items, nil
+}
+
+// childNamesConfigConfigFooExample returns the hashed names of the FooExample children
+// of the ConfigConfig named hashedName (whose labels are parentLabels). Once the footypeabcs.config.tsm.tanzu.vmware.com
+// informer has synced they come from the parent/child cache; until then the cache may be missing
+// children, so the server is asked instead.
+func (c *Clientset) childNamesConfigConfigFooExample(ctx context.Context,
+	hashedName string, parentLabels map[string]string) ([]string, error) {
+	if !cacheCold("footypeabcs.config.tsm.tanzu.vmware.com") {
+		return GetChildren("configs.config.tsm.tanzu.vmware.com", hashedName, "footypeabcs.config.tsm.tanzu.vmware.com"), nil
+	}
+	logger.Debugf("[childNames] footypeabcs.config.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
+	items, err := c.serverChildrenConfigConfigFooExample(ctx, parentLabels)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(items))
+	for i := range items {
+		names = append(names, items[i].GetName())
+	}
+	return names, nil
+}
+
+// serverChildrenConfigConfigSvcGrpInfo lists the SvcGrpInfo children of a
+// ConfigConfig (whose labels are parentLabels) from the server, bypassing the cache. It
+// is the answer while the svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com informer has not finished its initial list, when the
+// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
+// cannot tell whether children exist, and must not assume they do not.
+func (c *Clientset) serverChildrenConfigConfigSvcGrpInfo(ctx context.Context,
+	parentLabels map[string]string) ([]baseservicegrouptsmtanzuvmwarecomv1.SvcGroupLinkInfo, error) {
+	opts, err := childListOptions(parentLabels, "configs.config.tsm.tanzu.vmware.com")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+	}
+	opts.Limit = 0
+	list, err := c.baseClient.ServicegroupTsmV1().SvcGroupLinkInfos().List(ctx, opts)
+	if err != nil {
+		return nil, fmt.Errorf("%w: listing svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	}
+	return list.Items, nil
+}
+
+// childNamesConfigConfigSvcGrpInfo returns the hashed names of the SvcGrpInfo children
+// of the ConfigConfig named hashedName (whose labels are parentLabels). Once the svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com
+// informer has synced they come from the parent/child cache; until then the cache may be missing
+// children, so the server is asked instead.
+func (c *Clientset) childNamesConfigConfigSvcGrpInfo(ctx context.Context,
+	hashedName string, parentLabels map[string]string) ([]string, error) {
+	if !cacheCold("svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com") {
+		return GetChildren("configs.config.tsm.tanzu.vmware.com", hashedName, "svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com"), nil
+	}
+	logger.Debugf("[childNames] svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
+	items, err := c.serverChildrenConfigConfigSvcGrpInfo(ctx, parentLabels)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(items))
+	for i := range items {
+		names = append(names, items[i].GetName())
+	}
+	return names, nil
 }
 
 // CreateConfigByName creates object in the database without hashing the name.
@@ -1896,7 +2493,9 @@ func (group *ConfigTsmV1) UpdateConfigByName(ctx context.Context,
 func (group *ConfigTsmV1) ListConfigs(ctx context.Context,
 	opts metav1.ListOptions) (result []*ConfigConfig, err error) {
 	key := "configs.config.tsm.tanzu.vmware.com"
-	if s, ok := subscriptionMap.Load(key); ok {
+	// Served from the cache only once it has synced; before that it would be empty or partial,
+	// so the server answers (honouring opts). The cache is not consulted for opts either way.
+	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
 		items := s.(subscription).informer.GetStore().List()
 		result = make([]*ConfigConfig, len(items))
 		for k, v := range items {
@@ -1958,7 +2557,10 @@ func (obj *ConfigConfig) GetParent(ctx context.Context) (result *RootRoot, err e
 // GetGNS returns child of given type
 func (obj *ConfigConfig) GetGNS(ctx context.Context) (
 	result *GnsGns, err error) {
-	children := GetChildren("configs.config.tsm.tanzu.vmware.com", obj.Name, "gnses.gns.tsm.tanzu.vmware.com")
+	children, err := obj.client.childNamesConfigConfigGNS(ctx, obj.Name, obj.GetLabels())
+	if err != nil {
+		return nil, err
+	}
 	if len(children) == 0 {
 		return nil, NewChildNotFound(obj.DisplayName(), "Config.Config", "GNS")
 	}
@@ -1998,7 +2600,10 @@ func (obj *ConfigConfig) AddGNS(ctx context.Context,
 // and parents names and deletes it.
 
 func (obj *ConfigConfig) DeleteGNS(ctx context.Context) (err error) {
-	children := GetChildren("configs.config.tsm.tanzu.vmware.com", obj.Name, "gnses.gns.tsm.tanzu.vmware.com")
+	children, err := obj.client.childNamesConfigConfigGNS(ctx, obj.Name, obj.GetLabels())
+	if err != nil {
+		return err
+	}
 	if len(children) > 1 {
 		logger.Panicf("[ DeleteGNS] Cannot have more than 1 unnamed link for object %s. Current children %d", obj.GetName(), len(children))
 	}
@@ -2022,7 +2627,10 @@ func (obj *ConfigConfig) DeleteGNS(ctx context.Context) (err error) {
 // GetDNS returns child of given type
 func (obj *ConfigConfig) GetDNS(ctx context.Context) (
 	result *GnsDns, err error) {
-	children := GetChildren("configs.config.tsm.tanzu.vmware.com", obj.Name, "dnses.gns.tsm.tanzu.vmware.com")
+	children, err := obj.client.childNamesConfigConfigDNS(ctx, obj.Name, obj.GetLabels())
+	if err != nil {
+		return nil, err
+	}
 	if len(children) == 0 {
 		return nil, NewChildNotFound(obj.DisplayName(), "Config.Config", "DNS")
 	}
@@ -2068,7 +2676,10 @@ func (obj *ConfigConfig) AddDNS(ctx context.Context,
 // and parents names and deletes it.
 
 func (obj *ConfigConfig) DeleteDNS(ctx context.Context) (err error) {
-	children := GetChildren("configs.config.tsm.tanzu.vmware.com", obj.Name, "dnses.gns.tsm.tanzu.vmware.com")
+	children, err := obj.client.childNamesConfigConfigDNS(ctx, obj.Name, obj.GetLabels())
+	if err != nil {
+		return err
+	}
 	if len(children) > 1 {
 		logger.Panicf("[ DeleteDNS] Cannot have more than 1 unnamed link for object %s. Current children %d", obj.GetName(), len(children))
 	}
@@ -2092,7 +2703,10 @@ func (obj *ConfigConfig) DeleteDNS(ctx context.Context) (err error) {
 // GetVMPPolicies returns child of given type
 func (obj *ConfigConfig) GetVMPPolicies(ctx context.Context) (
 	result *PolicypkgVMpolicy, err error) {
-	children := GetChildren("configs.config.tsm.tanzu.vmware.com", obj.Name, "vmpolicies.policypkg.tsm.tanzu.vmware.com")
+	children, err := obj.client.childNamesConfigConfigVMPPolicies(ctx, obj.Name, obj.GetLabels())
+	if err != nil {
+		return nil, err
+	}
 	if len(children) == 0 {
 		return nil, NewChildNotFound(obj.DisplayName(), "Config.Config", "VMPPolicies")
 	}
@@ -2132,7 +2746,10 @@ func (obj *ConfigConfig) AddVMPPolicies(ctx context.Context,
 // and parents names and deletes it.
 
 func (obj *ConfigConfig) DeleteVMPPolicies(ctx context.Context) (err error) {
-	children := GetChildren("configs.config.tsm.tanzu.vmware.com", obj.Name, "vmpolicies.policypkg.tsm.tanzu.vmware.com")
+	children, err := obj.client.childNamesConfigConfigVMPPolicies(ctx, obj.Name, obj.GetLabels())
+	if err != nil {
+		return err
+	}
 	if len(children) > 1 {
 		logger.Panicf("[ DeleteVMPPolicies] Cannot have more than 1 unnamed link for object %s. Current children %d", obj.GetName(), len(children))
 	}
@@ -2156,7 +2773,10 @@ func (obj *ConfigConfig) DeleteVMPPolicies(ctx context.Context) (err error) {
 // GetDomain returns child of given type
 func (obj *ConfigConfig) GetDomain(ctx context.Context) (
 	result *ConfigDomain, err error) {
-	children := GetChildren("configs.config.tsm.tanzu.vmware.com", obj.Name, "domains.config.tsm.tanzu.vmware.com")
+	children, err := obj.client.childNamesConfigConfigDomain(ctx, obj.Name, obj.GetLabels())
+	if err != nil {
+		return nil, err
+	}
 	if len(children) == 0 {
 		return nil, NewChildNotFound(obj.DisplayName(), "Config.Config", "Domain")
 	}
@@ -2196,7 +2816,10 @@ func (obj *ConfigConfig) AddDomain(ctx context.Context,
 // and parents names and deletes it.
 
 func (obj *ConfigConfig) DeleteDomain(ctx context.Context) (err error) {
-	children := GetChildren("configs.config.tsm.tanzu.vmware.com", obj.Name, "domains.config.tsm.tanzu.vmware.com")
+	children, err := obj.client.childNamesConfigConfigDomain(ctx, obj.Name, obj.GetLabels())
+	if err != nil {
+		return err
+	}
 	if len(children) > 1 {
 		logger.Panicf("[ DeleteDomain] Cannot have more than 1 unnamed link for object %s. Current children %d", obj.GetName(), len(children))
 	}
@@ -2220,9 +2843,15 @@ func (obj *ConfigConfig) DeleteDomain(ctx context.Context) (err error) {
 type ConfigConfigFooExample struct {
 	client     *Clientset
 	FooExample []baseconfigtsmtanzuvmwarecomv1.Child
+	// err is set when the children could not be listed reliably (see ErrCacheNotSynced);
+	// Next returns it.
+	err error
 }
 
 func (n *ConfigConfigFooExample) Next(ctx context.Context) (*ConfigFooTypeABC, error) {
+	if n.err != nil {
+		return nil, n.err
+	}
 	for index, child := range n.FooExample {
 		logger.Debugf("[ConfigConfigFooExample Next] Get next FooExample with name %s", child.Name)
 		obj, err := n.client.Config().GetFooTypeABCByName(ctx, child.Name)
@@ -2242,11 +2871,18 @@ func (n *ConfigConfigFooExample) Next(ctx context.Context) (*ConfigFooTypeABC, e
 	return nil, nil
 }
 
-// GetAllFooExampleIter returns an iterator for all children of given type
+// GetAllFooExampleIter returns an iterator for all children of given type. While the
+// footypeabcs.config.tsm.tanzu.vmware.com cache has not synced the children are listed from the server; if that fails the
+// iterator's Next returns an error wrapping ErrCacheNotSynced.
 func (obj *ConfigConfig) GetAllFooExampleIter(ctx context.Context) (
 	result ConfigConfigFooExample) {
 	result.client = obj.client
-	for _, v := range GetChildren("configs.config.tsm.tanzu.vmware.com", obj.Name, "footypeabcs.config.tsm.tanzu.vmware.com") {
+	names, err := obj.client.childNamesConfigConfigFooExample(ctx, obj.Name, obj.GetLabels())
+	if err != nil {
+		result.err = err
+		return
+	}
+	for _, v := range names {
 		result.FooExample = append(result.FooExample, baseconfigtsmtanzuvmwarecomv1.Child{
 			Group: "config.tsm.tanzu.vmware.com",
 			Kind:  "FooTypeABC",
@@ -2256,9 +2892,24 @@ func (obj *ConfigConfig) GetAllFooExampleIter(ctx context.Context) (
 	return
 }
 
-// GetAllFooExample returns all children of a given type
+// GetAllFooExample returns all children of a given type. While the footypeabcs.config.tsm.tanzu.vmware.com cache
+// has not synced the children are read from the server, and a failure to do so is an error
+// wrapping ErrCacheNotSynced rather than an empty result.
 func (obj *ConfigConfig) GetAllFooExample(ctx context.Context) (
 	result []*ConfigFooTypeABC, err error) {
+	if cacheCold("footypeabcs.config.tsm.tanzu.vmware.com") {
+		items, err := obj.client.serverChildrenConfigConfigFooExample(ctx, obj.GetLabels())
+		if err != nil {
+			return nil, err
+		}
+		for i := range items {
+			result = append(result, &ConfigFooTypeABC{
+				client:     obj.client,
+				FooTypeABC: &items[i],
+			})
+		}
+		return result, nil
+	}
 	for _, v := range GetChildren("configs.config.tsm.tanzu.vmware.com", obj.Name, "footypeabcs.config.tsm.tanzu.vmware.com") {
 		logger.Debugf("[ConfigConfig GetAllFooExample] Get next FooExample with name %s", v)
 		l, err := obj.client.Config().GetFooTypeABCByName(ctx, v)
@@ -2281,13 +2932,19 @@ func (obj *ConfigConfig) GetFooExample(ctx context.Context,
 	parentLabels["configs.config.tsm.tanzu.vmware.com"] = obj.DisplayName()
 	childHashName := helper.GetHashedName("footypeabcs.config.tsm.tanzu.vmware.com", parentLabels, displayName)
 	logger.Debugf("[GetFooExample] in ConfigConfig with name %s, displayName %s, parentLabels %#v", childHashName, displayName, parentLabels)
-	if IsChildExists("configs.config.tsm.tanzu.vmware.com", obj.Name, "footypeabcs.config.tsm.tanzu.vmware.com", childHashName) == false {
+	// Until the child type's cache has synced it may be missing children, so its answer is not
+	// authoritative: the server decides.
+	cold := cacheCold("footypeabcs.config.tsm.tanzu.vmware.com")
+	if !cold && IsChildExists("configs.config.tsm.tanzu.vmware.com", obj.Name, "footypeabcs.config.tsm.tanzu.vmware.com", childHashName) == false {
 		logger.Debugf("[GetFooExample] ChildNotFound FooExample with name %s, displayName %s ", childHashName, displayName)
 		return nil, NewChildNotFound(obj.DisplayName(), "Config.Config", "FooExample", displayName)
 	}
 
 	logger.Debugf("[GetFooExample] invoke GetFooTypeABCByName name %s, displayName %s", childHashName, displayName)
 	result, err = obj.client.Config().GetFooTypeABCByName(ctx, childHashName)
+	if cold && errors.IsNotFound(err) {
+		return nil, NewChildNotFound(obj.DisplayName(), "Config.Config", "FooExample", displayName)
+	}
 	return
 }
 
@@ -2332,11 +2989,15 @@ func (obj *ConfigConfig) DeleteFooExample(ctx context.Context, displayName strin
 	}
 	parentLabels["configs.config.tsm.tanzu.vmware.com"] = obj.DisplayName()
 	childHashName := helper.GetHashedName("footypeabcs.config.tsm.tanzu.vmware.com", parentLabels, displayName)
-	if IsChildExists("configs.config.tsm.tanzu.vmware.com", obj.Name, "footypeabcs.config.tsm.tanzu.vmware.com", childHashName) == false {
+	cold := cacheCold("footypeabcs.config.tsm.tanzu.vmware.com")
+	if !cold && IsChildExists("configs.config.tsm.tanzu.vmware.com", obj.Name, "footypeabcs.config.tsm.tanzu.vmware.com", childHashName) == false {
 		return NewChildNotFound(obj.DisplayName(), "Config.Config", "FooExample", displayName)
 	}
 
 	err = obj.client.Config().DeleteFooTypeABCByName(ctx, childHashName)
+	if cold && errors.IsNotFound(err) {
+		return NewChildNotFound(obj.DisplayName(), "Config.Config", "FooExample", displayName)
+	}
 	if err != nil {
 		return err
 	}
@@ -2351,7 +3012,10 @@ func (obj *ConfigConfig) DeleteFooExample(ctx context.Context, displayName strin
 // GetSvcGrpInfo returns child of given type
 func (obj *ConfigConfig) GetSvcGrpInfo(ctx context.Context) (
 	result *ServicegroupSvcGroupLinkInfo, err error) {
-	children := GetChildren("configs.config.tsm.tanzu.vmware.com", obj.Name, "svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com")
+	children, err := obj.client.childNamesConfigConfigSvcGrpInfo(ctx, obj.Name, obj.GetLabels())
+	if err != nil {
+		return nil, err
+	}
 	if len(children) == 0 {
 		return nil, NewChildNotFound(obj.DisplayName(), "Config.Config", "SvcGrpInfo")
 	}
@@ -2391,7 +3055,10 @@ func (obj *ConfigConfig) AddSvcGrpInfo(ctx context.Context,
 // and parents names and deletes it.
 
 func (obj *ConfigConfig) DeleteSvcGrpInfo(ctx context.Context) (err error) {
-	children := GetChildren("configs.config.tsm.tanzu.vmware.com", obj.Name, "svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com")
+	children, err := obj.client.childNamesConfigConfigSvcGrpInfo(ctx, obj.Name, obj.GetLabels())
+	if err != nil {
+		return err
+	}
 	if len(children) > 1 {
 		logger.Panicf("[ DeleteSvcGrpInfo] Cannot have more than 1 unnamed link for object %s. Current children %d", obj.GetName(), len(children))
 	}
@@ -2487,11 +3154,40 @@ func (c *configConfigTsmV1Chainer) Subscribe() {
 	if _, ok := subscriptionMap.Load(key); !ok {
 		informer := informerconfigtsmtanzuvmwarecomv1.NewConfigInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
+}
+
+// HasSynced reports whether this type's informer has listed every existing object and the
+// client has recorded each in its parent/child cache, so lookups of this type and of the
+// children of other types served from the cache are complete. It is false while the initial list
+// is pending and while the type is not subscribed; once true it stays true. Pass the method
+// value to Clientset.WaitForCacheSync, and gate anything that treats a missing object as deleted
+// on it.
+func (c *configConfigTsmV1Chainer) HasSynced() bool {
+	s, ok := subscriptionMap.Load("configs.config.tsm.tanzu.vmware.com")
+	return ok && s.(subscription).hasSynced()
+}
+
+// link registers the client's own handler for the type: it keeps the parent/child cache in step
+// with the informer, and its registration is what HasSynced reports. It is called once, when the
+// informer is created.
+func (c *configConfigTsmV1Chainer) link(key string, informer cache.SharedIndexInformer) {
+	var (
+		reg cache.ResourceEventHandlerRegistration
+		err error
+	)
+
+	reg, err = c.RegisterAddCallback(c.addCallback)
+	if err == nil {
+		_, err = c.RegisterDeleteCallback(c.deleteCallback)
+	}
+
+	if err != nil {
+		logger.Errorf("[link] registering the cache handler for configs.config.tsm.tanzu.vmware.com failed: %v", err)
+		return
+	}
+	setSyncRegistration(key, reg)
 }
 
 func (c *configConfigTsmV1Chainer) Unsubscribe() {
@@ -2546,10 +3242,7 @@ func (c *configConfigTsmV1Chainer) RegisterEventHandler(addCB func(obj *ConfigCo
 		fmt.Println("Informer doesn't exists for ConfigConfig, so creating a new one")
 		informer = informerconfigtsmtanzuvmwarecomv1.NewConfigInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -2563,24 +3256,24 @@ func (c *configConfigTsmV1Chainer) RegisterEventHandler(addCB func(obj *ConfigCo
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterEventHandler AddFunc] Parent not found for configs.config.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist in the server", nc.Config.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterEventHandler AddFunc] Fetching parent for configs.config.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.Config.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
+
 			if parent == nil {
-				hashedName := helper.GetHashedName("roots.root.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["roots.root.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Root().ForceReadRootByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+				panic(fmt.Sprintf("[RegisterEventHandler AddFunc] Parent not found for configs.config.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.Config.Name))
 			}
+
 			if !IsChildExists("roots.root.tsm.tanzu.vmware.com", parent.Name, "configs.config.tsm.tanzu.vmware.com", nc.Name) {
 				AddChild("roots.root.tsm.tanzu.vmware.com", parent.Name, "configs.config.tsm.tanzu.vmware.com", nc.Name)
 			}
@@ -2608,33 +3301,9 @@ func (c *configConfigTsmV1Chainer) RegisterEventHandler(addCB func(obj *ConfigCo
 			}
 			logger.Debugf("[RegisterEventHandler DeleteFunc] Got Delete event for configs.config.tsm.tanzu.vmware.com name %s", nc.Config.Name)
 
-			var parent *RootRoot
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("roots.root.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["roots.root.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Root().ForceReadRootByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-
-			if IsChildExists("roots.root.tsm.tanzu.vmware.com", parent.Name, "configs.config.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("roots.root.tsm.tanzu.vmware.com", parent.Name, "configs.config.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("roots.root.tsm.tanzu.vmware.com", nc.Config.Labels, nc.Config.Labels["roots.root.tsm.tanzu.vmware.com"])
+			if IsChildExists("roots.root.tsm.tanzu.vmware.com", parentHashedName, "configs.config.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("roots.root.tsm.tanzu.vmware.com", parentHashedName, "configs.config.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			deleteCB(nc)
@@ -2660,10 +3329,7 @@ func (c *configConfigTsmV1Chainer) RegisterAddCallback(cbfn func(obj *ConfigConf
 		fmt.Println("Informer doesn't exists for ConfigConfig, so creating a new one")
 		informer = informerconfigtsmtanzuvmwarecomv1.NewConfigInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -2678,24 +3344,22 @@ func (c *configConfigTsmV1Chainer) RegisterAddCallback(cbfn func(obj *ConfigConf
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterAddCallback] Parent not found for configs.config.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist", nc.Config.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterAddCallback] Fetching parent for configs.config.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.Config.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("roots.root.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["roots.root.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Root().ForceReadRootByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
 
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+			if parent == nil {
+				panic(fmt.Sprintf("[RegisterAddCallback] Parent not found for configs.config.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.Config.Name))
 			}
 
 			if !IsChildExists("roots.root.tsm.tanzu.vmware.com", parent.Name, "configs.config.tsm.tanzu.vmware.com", nc.Name) {
@@ -2726,10 +3390,7 @@ func (c *configConfigTsmV1Chainer) RegisterUpdateCallback(cbfn func(oldObj, newO
 		fmt.Println("Informer doesn't exists for ConfigConfig, so creating a new one")
 		informer = informerconfigtsmtanzuvmwarecomv1.NewConfigInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -2767,10 +3428,7 @@ func (c *configConfigTsmV1Chainer) RegisterDeleteCallback(cbfn func(obj *ConfigC
 		fmt.Println("Informer doesn't exists for ConfigConfig, so creating a new one")
 		informer = informerconfigtsmtanzuvmwarecomv1.NewConfigInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -2781,34 +3439,9 @@ func (c *configConfigTsmV1Chainer) RegisterDeleteCallback(cbfn func(obj *ConfigC
 			}
 			logger.Debugf("[RegisterDeleteCallback] Got Delete event for configs.config.tsm.tanzu.vmware.com name %s", nc.Config.Name)
 
-			var parent *RootRoot
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-
-			if parent == nil {
-				hashedName := helper.GetHashedName("roots.root.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["roots.root.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Root().ForceReadRootByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-			if IsChildExists("roots.root.tsm.tanzu.vmware.com", parent.Name, "configs.config.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("roots.root.tsm.tanzu.vmware.com", parent.Name, "configs.config.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("roots.root.tsm.tanzu.vmware.com", nc.Config.Labels, nc.Config.Labels["roots.root.tsm.tanzu.vmware.com"])
+			if IsChildExists("roots.root.tsm.tanzu.vmware.com", parentHashedName, "configs.config.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("roots.root.tsm.tanzu.vmware.com", parentHashedName, "configs.config.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			cbfn(nc)
@@ -3278,6 +3911,12 @@ func (group *ConfigTsmV1) DeleteFooTypeABCByName(ctx context.Context, hashedName
 		return err
 	}
 
+	if blocker, err := blockingDeferredDescendant(ctx, group.client.DynamicClient, "footypeabcs.config.tsm.tanzu.vmware.com", result.GetLabels()); err != nil {
+		return err
+	} else if blocker != "" {
+		return fmt.Errorf("cannot be deleted as %s exists", blocker)
+	}
+
 	retryCount = 0
 	for {
 		err = group.client.baseClient.
@@ -3643,7 +4282,9 @@ func (group *ConfigTsmV1) UpdateFooTypeABCByName(ctx context.Context,
 func (group *ConfigTsmV1) ListFooTypeABCs(ctx context.Context,
 	opts metav1.ListOptions) (result []*ConfigFooTypeABC, err error) {
 	key := "footypeabcs.config.tsm.tanzu.vmware.com"
-	if s, ok := subscriptionMap.Load(key); ok {
+	// Served from the cache only once it has synced; before that it would be empty or partial,
+	// so the server answers (honouring opts). The cache is not consulted for opts either way.
+	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
 		items := s.(subscription).informer.GetStore().List()
 		result = make([]*ConfigFooTypeABC, len(items))
 		for k, v := range items {
@@ -3713,11 +4354,40 @@ func (c *footypeabcConfigTsmV1Chainer) Subscribe() {
 	if _, ok := subscriptionMap.Load(key); !ok {
 		informer := informerconfigtsmtanzuvmwarecomv1.NewFooTypeABCInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
+}
+
+// HasSynced reports whether this type's informer has listed every existing object and the
+// client has recorded each in its parent/child cache, so lookups of this type and of the
+// children of other types served from the cache are complete. It is false while the initial list
+// is pending and while the type is not subscribed; once true it stays true. Pass the method
+// value to Clientset.WaitForCacheSync, and gate anything that treats a missing object as deleted
+// on it.
+func (c *footypeabcConfigTsmV1Chainer) HasSynced() bool {
+	s, ok := subscriptionMap.Load("footypeabcs.config.tsm.tanzu.vmware.com")
+	return ok && s.(subscription).hasSynced()
+}
+
+// link registers the client's own handler for the type: it keeps the parent/child cache in step
+// with the informer, and its registration is what HasSynced reports. It is called once, when the
+// informer is created.
+func (c *footypeabcConfigTsmV1Chainer) link(key string, informer cache.SharedIndexInformer) {
+	var (
+		reg cache.ResourceEventHandlerRegistration
+		err error
+	)
+
+	reg, err = c.RegisterAddCallback(c.addCallback)
+	if err == nil {
+		_, err = c.RegisterDeleteCallback(c.deleteCallback)
+	}
+
+	if err != nil {
+		logger.Errorf("[link] registering the cache handler for footypeabcs.config.tsm.tanzu.vmware.com failed: %v", err)
+		return
+	}
+	setSyncRegistration(key, reg)
 }
 
 func (c *footypeabcConfigTsmV1Chainer) Unsubscribe() {
@@ -3772,10 +4442,7 @@ func (c *footypeabcConfigTsmV1Chainer) RegisterEventHandler(addCB func(obj *Conf
 		fmt.Println("Informer doesn't exists for ConfigFooTypeABC, so creating a new one")
 		informer = informerconfigtsmtanzuvmwarecomv1.NewFooTypeABCInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -3789,24 +4456,24 @@ func (c *footypeabcConfigTsmV1Chainer) RegisterEventHandler(addCB func(obj *Conf
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterEventHandler AddFunc] Parent not found for footypeabcs.config.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist in the server", nc.FooTypeABC.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterEventHandler AddFunc] Fetching parent for footypeabcs.config.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.FooTypeABC.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
+
 			if parent == nil {
-				hashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["configs.config.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Config().ForceReadConfigByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+				panic(fmt.Sprintf("[RegisterEventHandler AddFunc] Parent not found for footypeabcs.config.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.FooTypeABC.Name))
 			}
+
 			if !IsChildExists("configs.config.tsm.tanzu.vmware.com", parent.Name, "footypeabcs.config.tsm.tanzu.vmware.com", nc.Name) {
 				AddChild("configs.config.tsm.tanzu.vmware.com", parent.Name, "footypeabcs.config.tsm.tanzu.vmware.com", nc.Name)
 			}
@@ -3834,33 +4501,9 @@ func (c *footypeabcConfigTsmV1Chainer) RegisterEventHandler(addCB func(obj *Conf
 			}
 			logger.Debugf("[RegisterEventHandler DeleteFunc] Got Delete event for footypeabcs.config.tsm.tanzu.vmware.com name %s", nc.FooTypeABC.Name)
 
-			var parent *ConfigConfig
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["configs.config.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Config().ForceReadConfigByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-
-			if IsChildExists("configs.config.tsm.tanzu.vmware.com", parent.Name, "footypeabcs.config.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("configs.config.tsm.tanzu.vmware.com", parent.Name, "footypeabcs.config.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.FooTypeABC.Labels, nc.FooTypeABC.Labels["configs.config.tsm.tanzu.vmware.com"])
+			if IsChildExists("configs.config.tsm.tanzu.vmware.com", parentHashedName, "footypeabcs.config.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("configs.config.tsm.tanzu.vmware.com", parentHashedName, "footypeabcs.config.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			deleteCB(nc)
@@ -3886,10 +4529,7 @@ func (c *footypeabcConfigTsmV1Chainer) RegisterAddCallback(cbfn func(obj *Config
 		fmt.Println("Informer doesn't exists for ConfigFooTypeABC, so creating a new one")
 		informer = informerconfigtsmtanzuvmwarecomv1.NewFooTypeABCInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -3904,24 +4544,22 @@ func (c *footypeabcConfigTsmV1Chainer) RegisterAddCallback(cbfn func(obj *Config
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterAddCallback] Parent not found for footypeabcs.config.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist", nc.FooTypeABC.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterAddCallback] Fetching parent for footypeabcs.config.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.FooTypeABC.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["configs.config.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Config().ForceReadConfigByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
 
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+			if parent == nil {
+				panic(fmt.Sprintf("[RegisterAddCallback] Parent not found for footypeabcs.config.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.FooTypeABC.Name))
 			}
 
 			if !IsChildExists("configs.config.tsm.tanzu.vmware.com", parent.Name, "footypeabcs.config.tsm.tanzu.vmware.com", nc.Name) {
@@ -3952,10 +4590,7 @@ func (c *footypeabcConfigTsmV1Chainer) RegisterUpdateCallback(cbfn func(oldObj, 
 		fmt.Println("Informer doesn't exists for ConfigFooTypeABC, so creating a new one")
 		informer = informerconfigtsmtanzuvmwarecomv1.NewFooTypeABCInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -3993,10 +4628,7 @@ func (c *footypeabcConfigTsmV1Chainer) RegisterDeleteCallback(cbfn func(obj *Con
 		fmt.Println("Informer doesn't exists for ConfigFooTypeABC, so creating a new one")
 		informer = informerconfigtsmtanzuvmwarecomv1.NewFooTypeABCInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -4007,34 +4639,9 @@ func (c *footypeabcConfigTsmV1Chainer) RegisterDeleteCallback(cbfn func(obj *Con
 			}
 			logger.Debugf("[RegisterDeleteCallback] Got Delete event for footypeabcs.config.tsm.tanzu.vmware.com name %s", nc.FooTypeABC.Name)
 
-			var parent *ConfigConfig
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-
-			if parent == nil {
-				hashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["configs.config.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Config().ForceReadConfigByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-			if IsChildExists("configs.config.tsm.tanzu.vmware.com", parent.Name, "footypeabcs.config.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("configs.config.tsm.tanzu.vmware.com", parent.Name, "footypeabcs.config.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.FooTypeABC.Labels, nc.FooTypeABC.Labels["configs.config.tsm.tanzu.vmware.com"])
+			if IsChildExists("configs.config.tsm.tanzu.vmware.com", parentHashedName, "footypeabcs.config.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("configs.config.tsm.tanzu.vmware.com", parentHashedName, "footypeabcs.config.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			cbfn(nc)
@@ -4209,6 +4816,12 @@ func (group *ConfigTsmV1) DeleteDomainByName(ctx context.Context, hashedName str
 
 	if result == nil {
 		return err
+	}
+
+	if blocker, err := blockingDeferredDescendant(ctx, group.client.DynamicClient, "domains.config.tsm.tanzu.vmware.com", result.GetLabels()); err != nil {
+		return err
+	} else if blocker != "" {
+		return fmt.Errorf("cannot be deleted as %s exists", blocker)
 	}
 
 	retryCount = 0
@@ -4639,7 +5252,9 @@ func (group *ConfigTsmV1) UpdateDomainByName(ctx context.Context,
 func (group *ConfigTsmV1) ListDomains(ctx context.Context,
 	opts metav1.ListOptions) (result []*ConfigDomain, err error) {
 	key := "domains.config.tsm.tanzu.vmware.com"
-	if s, ok := subscriptionMap.Load(key); ok {
+	// Served from the cache only once it has synced; before that it would be empty or partial,
+	// so the server answers (honouring opts). The cache is not consulted for opts either way.
+	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
 		items := s.(subscription).informer.GetStore().List()
 		result = make([]*ConfigDomain, len(items))
 		for k, v := range items {
@@ -4709,11 +5324,40 @@ func (c *domainConfigTsmV1Chainer) Subscribe() {
 	if _, ok := subscriptionMap.Load(key); !ok {
 		informer := informerconfigtsmtanzuvmwarecomv1.NewDomainInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
+}
+
+// HasSynced reports whether this type's informer has listed every existing object and the
+// client has recorded each in its parent/child cache, so lookups of this type and of the
+// children of other types served from the cache are complete. It is false while the initial list
+// is pending and while the type is not subscribed; once true it stays true. Pass the method
+// value to Clientset.WaitForCacheSync, and gate anything that treats a missing object as deleted
+// on it.
+func (c *domainConfigTsmV1Chainer) HasSynced() bool {
+	s, ok := subscriptionMap.Load("domains.config.tsm.tanzu.vmware.com")
+	return ok && s.(subscription).hasSynced()
+}
+
+// link registers the client's own handler for the type: it keeps the parent/child cache in step
+// with the informer, and its registration is what HasSynced reports. It is called once, when the
+// informer is created.
+func (c *domainConfigTsmV1Chainer) link(key string, informer cache.SharedIndexInformer) {
+	var (
+		reg cache.ResourceEventHandlerRegistration
+		err error
+	)
+
+	reg, err = c.RegisterAddCallback(c.addCallback)
+	if err == nil {
+		_, err = c.RegisterDeleteCallback(c.deleteCallback)
+	}
+
+	if err != nil {
+		logger.Errorf("[link] registering the cache handler for domains.config.tsm.tanzu.vmware.com failed: %v", err)
+		return
+	}
+	setSyncRegistration(key, reg)
 }
 
 func (c *domainConfigTsmV1Chainer) Unsubscribe() {
@@ -4768,10 +5412,7 @@ func (c *domainConfigTsmV1Chainer) RegisterEventHandler(addCB func(obj *ConfigDo
 		fmt.Println("Informer doesn't exists for ConfigDomain, so creating a new one")
 		informer = informerconfigtsmtanzuvmwarecomv1.NewDomainInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -4785,24 +5426,24 @@ func (c *domainConfigTsmV1Chainer) RegisterEventHandler(addCB func(obj *ConfigDo
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterEventHandler AddFunc] Parent not found for domains.config.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist in the server", nc.Domain.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterEventHandler AddFunc] Fetching parent for domains.config.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.Domain.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
+
 			if parent == nil {
-				hashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["configs.config.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Config().ForceReadConfigByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+				panic(fmt.Sprintf("[RegisterEventHandler AddFunc] Parent not found for domains.config.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.Domain.Name))
 			}
+
 			if !IsChildExists("configs.config.tsm.tanzu.vmware.com", parent.Name, "domains.config.tsm.tanzu.vmware.com", nc.Name) {
 				AddChild("configs.config.tsm.tanzu.vmware.com", parent.Name, "domains.config.tsm.tanzu.vmware.com", nc.Name)
 			}
@@ -4830,33 +5471,9 @@ func (c *domainConfigTsmV1Chainer) RegisterEventHandler(addCB func(obj *ConfigDo
 			}
 			logger.Debugf("[RegisterEventHandler DeleteFunc] Got Delete event for domains.config.tsm.tanzu.vmware.com name %s", nc.Domain.Name)
 
-			var parent *ConfigConfig
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["configs.config.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Config().ForceReadConfigByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-
-			if IsChildExists("configs.config.tsm.tanzu.vmware.com", parent.Name, "domains.config.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("configs.config.tsm.tanzu.vmware.com", parent.Name, "domains.config.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Domain.Labels, nc.Domain.Labels["configs.config.tsm.tanzu.vmware.com"])
+			if IsChildExists("configs.config.tsm.tanzu.vmware.com", parentHashedName, "domains.config.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("configs.config.tsm.tanzu.vmware.com", parentHashedName, "domains.config.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			deleteCB(nc)
@@ -4882,10 +5499,7 @@ func (c *domainConfigTsmV1Chainer) RegisterAddCallback(cbfn func(obj *ConfigDoma
 		fmt.Println("Informer doesn't exists for ConfigDomain, so creating a new one")
 		informer = informerconfigtsmtanzuvmwarecomv1.NewDomainInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -4900,24 +5514,22 @@ func (c *domainConfigTsmV1Chainer) RegisterAddCallback(cbfn func(obj *ConfigDoma
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterAddCallback] Parent not found for domains.config.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist", nc.Domain.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterAddCallback] Fetching parent for domains.config.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.Domain.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["configs.config.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Config().ForceReadConfigByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
 
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+			if parent == nil {
+				panic(fmt.Sprintf("[RegisterAddCallback] Parent not found for domains.config.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.Domain.Name))
 			}
 
 			if !IsChildExists("configs.config.tsm.tanzu.vmware.com", parent.Name, "domains.config.tsm.tanzu.vmware.com", nc.Name) {
@@ -4948,10 +5560,7 @@ func (c *domainConfigTsmV1Chainer) RegisterUpdateCallback(cbfn func(oldObj, newO
 		fmt.Println("Informer doesn't exists for ConfigDomain, so creating a new one")
 		informer = informerconfigtsmtanzuvmwarecomv1.NewDomainInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -4989,10 +5598,7 @@ func (c *domainConfigTsmV1Chainer) RegisterDeleteCallback(cbfn func(obj *ConfigD
 		fmt.Println("Informer doesn't exists for ConfigDomain, so creating a new one")
 		informer = informerconfigtsmtanzuvmwarecomv1.NewDomainInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -5003,34 +5609,9 @@ func (c *domainConfigTsmV1Chainer) RegisterDeleteCallback(cbfn func(obj *ConfigD
 			}
 			logger.Debugf("[RegisterDeleteCallback] Got Delete event for domains.config.tsm.tanzu.vmware.com name %s", nc.Domain.Name)
 
-			var parent *ConfigConfig
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-
-			if parent == nil {
-				hashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["configs.config.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Config().ForceReadConfigByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-			if IsChildExists("configs.config.tsm.tanzu.vmware.com", parent.Name, "domains.config.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("configs.config.tsm.tanzu.vmware.com", parent.Name, "domains.config.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Domain.Labels, nc.Domain.Labels["configs.config.tsm.tanzu.vmware.com"])
+			if IsChildExists("configs.config.tsm.tanzu.vmware.com", parentHashedName, "domains.config.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("configs.config.tsm.tanzu.vmware.com", parentHashedName, "domains.config.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			cbfn(nc)
@@ -5205,6 +5786,12 @@ func (group *GnsTsmV1) DeleteFooByName(ctx context.Context, hashedName string) (
 
 	if result == nil {
 		return err
+	}
+
+	if blocker, err := blockingDeferredDescendant(ctx, group.client.DynamicClient, "foos.gns.tsm.tanzu.vmware.com", result.GetLabels()); err != nil {
+		return err
+	} else if blocker != "" {
+		return fmt.Errorf("cannot be deleted as %s exists", blocker)
 	}
 
 	retryCount = 0
@@ -5467,7 +6054,9 @@ func (group *GnsTsmV1) UpdateFooByName(ctx context.Context,
 func (group *GnsTsmV1) ListFoos(ctx context.Context,
 	opts metav1.ListOptions) (result []*GnsFoo, err error) {
 	key := "foos.gns.tsm.tanzu.vmware.com"
-	if s, ok := subscriptionMap.Load(key); ok {
+	// Served from the cache only once it has synced; before that it would be empty or partial,
+	// so the server answers (honouring opts). The cache is not consulted for opts either way.
+	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
 		items := s.(subscription).informer.GetStore().List()
 		result = make([]*GnsFoo, len(items))
 		for k, v := range items {
@@ -5537,11 +6126,40 @@ func (c *fooGnsTsmV1Chainer) Subscribe() {
 	if _, ok := subscriptionMap.Load(key); !ok {
 		informer := informergnstsmtanzuvmwarecomv1.NewFooInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
+}
+
+// HasSynced reports whether this type's informer has listed every existing object and the
+// client has recorded each in its parent/child cache, so lookups of this type and of the
+// children of other types served from the cache are complete. It is false while the initial list
+// is pending and while the type is not subscribed; once true it stays true. Pass the method
+// value to Clientset.WaitForCacheSync, and gate anything that treats a missing object as deleted
+// on it.
+func (c *fooGnsTsmV1Chainer) HasSynced() bool {
+	s, ok := subscriptionMap.Load("foos.gns.tsm.tanzu.vmware.com")
+	return ok && s.(subscription).hasSynced()
+}
+
+// link registers the client's own handler for the type: it keeps the parent/child cache in step
+// with the informer, and its registration is what HasSynced reports. It is called once, when the
+// informer is created.
+func (c *fooGnsTsmV1Chainer) link(key string, informer cache.SharedIndexInformer) {
+	var (
+		reg cache.ResourceEventHandlerRegistration
+		err error
+	)
+
+	reg, err = c.RegisterAddCallback(c.addCallback)
+	if err == nil {
+		_, err = c.RegisterDeleteCallback(c.deleteCallback)
+	}
+
+	if err != nil {
+		logger.Errorf("[link] registering the cache handler for foos.gns.tsm.tanzu.vmware.com failed: %v", err)
+		return
+	}
+	setSyncRegistration(key, reg)
 }
 
 func (c *fooGnsTsmV1Chainer) Unsubscribe() {
@@ -5596,10 +6214,7 @@ func (c *fooGnsTsmV1Chainer) RegisterEventHandler(addCB func(obj *GnsFoo), updat
 		fmt.Println("Informer doesn't exists for GnsFoo, so creating a new one")
 		informer = informergnstsmtanzuvmwarecomv1.NewFooInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -5613,24 +6228,24 @@ func (c *fooGnsTsmV1Chainer) RegisterEventHandler(addCB func(obj *GnsFoo), updat
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterEventHandler AddFunc] Parent not found for foos.gns.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist in the server", nc.Foo.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterEventHandler AddFunc] Fetching parent for foos.gns.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.Foo.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
+
 			if parent == nil {
-				hashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["gnses.gns.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Gns().ForceReadGnsByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+				panic(fmt.Sprintf("[RegisterEventHandler AddFunc] Parent not found for foos.gns.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.Foo.Name))
 			}
+
 			if !IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "foos.gns.tsm.tanzu.vmware.com", nc.Name) {
 				AddChild("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "foos.gns.tsm.tanzu.vmware.com", nc.Name)
 			}
@@ -5658,33 +6273,9 @@ func (c *fooGnsTsmV1Chainer) RegisterEventHandler(addCB func(obj *GnsFoo), updat
 			}
 			logger.Debugf("[RegisterEventHandler DeleteFunc] Got Delete event for foos.gns.tsm.tanzu.vmware.com name %s", nc.Foo.Name)
 
-			var parent *GnsGns
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["gnses.gns.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Gns().ForceReadGnsByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-
-			if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "foos.gns.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "foos.gns.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Foo.Labels, nc.Foo.Labels["gnses.gns.tsm.tanzu.vmware.com"])
+			if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parentHashedName, "foos.gns.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parentHashedName, "foos.gns.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			deleteCB(nc)
@@ -5710,10 +6301,7 @@ func (c *fooGnsTsmV1Chainer) RegisterAddCallback(cbfn func(obj *GnsFoo)) (cache.
 		fmt.Println("Informer doesn't exists for GnsFoo, so creating a new one")
 		informer = informergnstsmtanzuvmwarecomv1.NewFooInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -5728,24 +6316,22 @@ func (c *fooGnsTsmV1Chainer) RegisterAddCallback(cbfn func(obj *GnsFoo)) (cache.
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterAddCallback] Parent not found for foos.gns.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist", nc.Foo.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterAddCallback] Fetching parent for foos.gns.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.Foo.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["gnses.gns.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Gns().ForceReadGnsByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
 
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+			if parent == nil {
+				panic(fmt.Sprintf("[RegisterAddCallback] Parent not found for foos.gns.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.Foo.Name))
 			}
 
 			if !IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "foos.gns.tsm.tanzu.vmware.com", nc.Name) {
@@ -5776,10 +6362,7 @@ func (c *fooGnsTsmV1Chainer) RegisterUpdateCallback(cbfn func(oldObj, newObj *Gn
 		fmt.Println("Informer doesn't exists for GnsFoo, so creating a new one")
 		informer = informergnstsmtanzuvmwarecomv1.NewFooInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -5817,10 +6400,7 @@ func (c *fooGnsTsmV1Chainer) RegisterDeleteCallback(cbfn func(obj *GnsFoo)) (cac
 		fmt.Println("Informer doesn't exists for GnsFoo, so creating a new one")
 		informer = informergnstsmtanzuvmwarecomv1.NewFooInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -5831,34 +6411,9 @@ func (c *fooGnsTsmV1Chainer) RegisterDeleteCallback(cbfn func(obj *GnsFoo)) (cac
 			}
 			logger.Debugf("[RegisterDeleteCallback] Got Delete event for foos.gns.tsm.tanzu.vmware.com name %s", nc.Foo.Name)
 
-			var parent *GnsGns
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-
-			if parent == nil {
-				hashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["gnses.gns.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Gns().ForceReadGnsByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-			if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "foos.gns.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "foos.gns.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Foo.Labels, nc.Foo.Labels["gnses.gns.tsm.tanzu.vmware.com"])
+			if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parentHashedName, "foos.gns.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parentHashedName, "foos.gns.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			cbfn(nc)
@@ -6035,6 +6590,12 @@ func (group *GnsTsmV1) DeleteGnsByName(ctx context.Context, hashedName string) (
 		return err
 	}
 
+	if blocker, err := blockingDeferredDescendant(ctx, group.client.DynamicClient, "gnses.gns.tsm.tanzu.vmware.com", result.GetLabels()); err != nil {
+		return err
+	} else if blocker != "" {
+		return fmt.Errorf("cannot be deleted as %s exists", blocker)
+	}
+
 	retryCount = 0
 	for {
 		err = group.client.baseClient.
@@ -6089,6 +6650,372 @@ func (group *GnsTsmV1) DeleteGnsByName(ctx context.Context, hashedName string) (
 	RemoveChild("configs.config.tsm.tanzu.vmware.com", parentName, "gnses.gns.tsm.tanzu.vmware.com", hashedName)
 
 	return nil
+}
+
+// FinalizeDeleteGnsByName cascades into hashedName's direct children using
+// the same normal Delete<Child>ByName semantics any ordinary cascade uses, then removes the
+// nexus-deferred-delete finalizer from hashedName itself (if present), so it can actually be
+// garbage-collected rather than left Terminating. It does not force past, or touch the finalizer
+// of, any nested deferred-delete descendant it encounters while cascading -- that child's own
+// accept-and-hold behavior applies as normal, delegating entirely to its own owning controller.
+// This is meant for the owning controller to call on itself once it has decided it's ready to
+// complete its own teardown, not for arbitrary callers.
+func (group *GnsTsmV1) FinalizeDeleteGnsByName(ctx context.Context, hashedName string) error {
+	result, getErr := group.client.baseClient.
+		GnsTsmV1().
+		Gnses().Get(ctx, hashedName, metav1.GetOptions{})
+	if getErr != nil && !errors.IsNotFound(getErr) {
+		return getErr
+	}
+
+	var labels map[string]string
+	if getErr == nil {
+		labels = result.GetLabels()
+	}
+
+	GnsServiceGroupsChildren, err := group.client.childNamesGnsGnsGnsServiceGroups(ctx, hashedName, labels)
+	if err != nil {
+		return err
+	}
+	for _, child := range GnsServiceGroupsChildren {
+		if err := group.client.Servicegroup().DeleteSvcGroupByName(ctx, child); err != nil && errors.IsNotFound(err) == false {
+			return err
+		}
+		RemoveChild("gnses.gns.tsm.tanzu.vmware.com", hashedName, "svcgroups.servicegroup.tsm.tanzu.vmware.com", child)
+	}
+
+	GnsAccessControlPolicyChildren, err := group.client.childNamesGnsGnsGnsAccessControlPolicy(ctx, hashedName, labels)
+	if err != nil {
+		return err
+	}
+	for _, child := range GnsAccessControlPolicyChildren {
+		if err := group.client.Policypkg().DeleteAccessControlPolicyByName(ctx, child); err != nil && errors.IsNotFound(err) == false {
+			return err
+		}
+		RemoveChild("gnses.gns.tsm.tanzu.vmware.com", hashedName, "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", child)
+	}
+
+	FooChildChildren, err := group.client.childNamesGnsGnsFooChild(ctx, hashedName, labels)
+	if err != nil {
+		return err
+	}
+	for _, child := range FooChildChildren {
+		if err := group.client.Gns().DeleteBarChildByName(ctx, child); err != nil && errors.IsNotFound(err) == false {
+			return err
+		}
+		RemoveChild("gnses.gns.tsm.tanzu.vmware.com", hashedName, "barchilds.gns.tsm.tanzu.vmware.com", child)
+	}
+
+	IgnoreChildChildren, err := group.client.childNamesGnsGnsIgnoreChild(ctx, hashedName, labels)
+	if err != nil {
+		return err
+	}
+	for _, child := range IgnoreChildChildren {
+		if err := group.client.Gns().DeleteIgnoreChildByName(ctx, child); err != nil && errors.IsNotFound(err) == false {
+			return err
+		}
+		RemoveChild("gnses.gns.tsm.tanzu.vmware.com", hashedName, "ignorechilds.gns.tsm.tanzu.vmware.com", child)
+	}
+
+	FooChildren, err := group.client.childNamesGnsGnsFoo(ctx, hashedName, labels)
+	if err != nil {
+		return err
+	}
+	for _, child := range FooChildren {
+		if err := group.client.Gns().DeleteFooByName(ctx, child); err != nil && errors.IsNotFound(err) == false {
+			return err
+		}
+		RemoveChild("gnses.gns.tsm.tanzu.vmware.com", hashedName, "foos.gns.tsm.tanzu.vmware.com", child)
+	}
+
+	TestOptionalParentPathParamChildChildren, err := group.client.childNamesGnsGnsTestOptionalParentPathParamChild(ctx, hashedName, labels)
+	if err != nil {
+		return err
+	}
+	for _, child := range TestOptionalParentPathParamChildChildren {
+		if err := group.client.Optionalparentpathparam().DeleteOptionalParentPathParamByName(ctx, child); err != nil && errors.IsNotFound(err) == false {
+			return err
+		}
+		RemoveChild("gnses.gns.tsm.tanzu.vmware.com", hashedName, "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com", child)
+	}
+
+	if getErr != nil {
+		// The object is already gone.
+		return nil
+	}
+	var remainingFinalizers []string
+	for _, finalizer := range result.Finalizers {
+		if finalizer != nexusDeferredDeleteAnnotation {
+			remainingFinalizers = append(remainingFinalizers, finalizer)
+		}
+	}
+	if len(remainingFinalizers) != len(result.Finalizers) {
+		payload, err := json.Marshal(map[string]interface{}{
+			"metadata": map[string]interface{}{"finalizers": remainingFinalizers},
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := group.client.baseClient.
+			GnsTsmV1().
+			Gnses().Patch(ctx, hashedName, types.MergePatchType, payload, metav1.PatchOptions{}); err != nil && errors.IsNotFound(err) == false {
+			return err
+		}
+	}
+
+	// Issue the raw delete directly, bypassing DeleteGnsByName's own
+	// pre-check: that check would be both too late (the finalizer patch above may have already
+	// let the apiserver garbage-collect this object the instant its finalizer list emptied, so
+	// nothing we decide here can undo that) and wrong here (FinalizeDelete has already made its
+	// deliberate decision to proceed, including through any nested deferred-delete child it
+	// cascaded into above). The object may already be gone by this point, so NotFound is
+	// expected and not an error.
+	if err := group.client.baseClient.
+		GnsTsmV1().
+		Gnses().Delete(ctx, hashedName, metav1.DeleteOptions{}); err != nil && errors.IsNotFound(err) == false {
+		return err
+	}
+	return nil
+}
+
+// serverChildrenGnsGnsGnsServiceGroups lists the GnsServiceGroups children of a
+// GnsGns (whose labels are parentLabels) from the server, bypassing the cache. It
+// is the answer while the svcgroups.servicegroup.tsm.tanzu.vmware.com informer has not finished its initial list, when the
+// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
+// cannot tell whether children exist, and must not assume they do not.
+func (c *Clientset) serverChildrenGnsGnsGnsServiceGroups(ctx context.Context,
+	parentLabels map[string]string) ([]baseservicegrouptsmtanzuvmwarecomv1.SvcGroup, error) {
+	opts, err := childListOptions(parentLabels, "gnses.gns.tsm.tanzu.vmware.com")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+	}
+	opts.Limit = 0
+	list, err := c.baseClient.ServicegroupTsmV1().SvcGroups().List(ctx, opts)
+	if err != nil {
+		return nil, fmt.Errorf("%w: listing svcgroups.servicegroup.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	}
+	return list.Items, nil
+}
+
+// childNamesGnsGnsGnsServiceGroups returns the hashed names of the GnsServiceGroups children
+// of the GnsGns named hashedName (whose labels are parentLabels). Once the svcgroups.servicegroup.tsm.tanzu.vmware.com
+// informer has synced they come from the parent/child cache; until then the cache may be missing
+// children, so the server is asked instead.
+func (c *Clientset) childNamesGnsGnsGnsServiceGroups(ctx context.Context,
+	hashedName string, parentLabels map[string]string) ([]string, error) {
+	if !cacheCold("svcgroups.servicegroup.tsm.tanzu.vmware.com") {
+		return GetChildren("gnses.gns.tsm.tanzu.vmware.com", hashedName, "svcgroups.servicegroup.tsm.tanzu.vmware.com"), nil
+	}
+	logger.Debugf("[childNames] svcgroups.servicegroup.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
+	items, err := c.serverChildrenGnsGnsGnsServiceGroups(ctx, parentLabels)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(items))
+	for i := range items {
+		names = append(names, items[i].GetName())
+	}
+	return names, nil
+}
+
+// serverChildrenGnsGnsGnsAccessControlPolicy lists the GnsAccessControlPolicy children of a
+// GnsGns (whose labels are parentLabels) from the server, bypassing the cache. It
+// is the answer while the accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com informer has not finished its initial list, when the
+// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
+// cannot tell whether children exist, and must not assume they do not.
+func (c *Clientset) serverChildrenGnsGnsGnsAccessControlPolicy(ctx context.Context,
+	parentLabels map[string]string) ([]basepolicypkgtsmtanzuvmwarecomv1.AccessControlPolicy, error) {
+	opts, err := childListOptions(parentLabels, "gnses.gns.tsm.tanzu.vmware.com")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+	}
+	opts.Limit = 0
+	list, err := c.baseClient.PolicypkgTsmV1().AccessControlPolicies().List(ctx, opts)
+	if err != nil {
+		return nil, fmt.Errorf("%w: listing accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	}
+	return list.Items, nil
+}
+
+// childNamesGnsGnsGnsAccessControlPolicy returns the hashed names of the GnsAccessControlPolicy children
+// of the GnsGns named hashedName (whose labels are parentLabels). Once the accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com
+// informer has synced they come from the parent/child cache; until then the cache may be missing
+// children, so the server is asked instead.
+func (c *Clientset) childNamesGnsGnsGnsAccessControlPolicy(ctx context.Context,
+	hashedName string, parentLabels map[string]string) ([]string, error) {
+	if !cacheCold("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com") {
+		return GetChildren("gnses.gns.tsm.tanzu.vmware.com", hashedName, "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com"), nil
+	}
+	logger.Debugf("[childNames] accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
+	items, err := c.serverChildrenGnsGnsGnsAccessControlPolicy(ctx, parentLabels)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(items))
+	for i := range items {
+		names = append(names, items[i].GetName())
+	}
+	return names, nil
+}
+
+// serverChildrenGnsGnsFooChild lists the FooChild children of a
+// GnsGns (whose labels are parentLabels) from the server, bypassing the cache. It
+// is the answer while the barchilds.gns.tsm.tanzu.vmware.com informer has not finished its initial list, when the
+// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
+// cannot tell whether children exist, and must not assume they do not.
+func (c *Clientset) serverChildrenGnsGnsFooChild(ctx context.Context,
+	parentLabels map[string]string) ([]basegnstsmtanzuvmwarecomv1.BarChild, error) {
+	opts, err := childListOptions(parentLabels, "gnses.gns.tsm.tanzu.vmware.com")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+	}
+	opts.Limit = 0
+	list, err := c.baseClient.GnsTsmV1().BarChilds().List(ctx, opts)
+	if err != nil {
+		return nil, fmt.Errorf("%w: listing barchilds.gns.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	}
+	return list.Items, nil
+}
+
+// childNamesGnsGnsFooChild returns the hashed names of the FooChild children
+// of the GnsGns named hashedName (whose labels are parentLabels). Once the barchilds.gns.tsm.tanzu.vmware.com
+// informer has synced they come from the parent/child cache; until then the cache may be missing
+// children, so the server is asked instead.
+func (c *Clientset) childNamesGnsGnsFooChild(ctx context.Context,
+	hashedName string, parentLabels map[string]string) ([]string, error) {
+	if !cacheCold("barchilds.gns.tsm.tanzu.vmware.com") {
+		return GetChildren("gnses.gns.tsm.tanzu.vmware.com", hashedName, "barchilds.gns.tsm.tanzu.vmware.com"), nil
+	}
+	logger.Debugf("[childNames] barchilds.gns.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
+	items, err := c.serverChildrenGnsGnsFooChild(ctx, parentLabels)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(items))
+	for i := range items {
+		names = append(names, items[i].GetName())
+	}
+	return names, nil
+}
+
+// serverChildrenGnsGnsIgnoreChild lists the IgnoreChild children of a
+// GnsGns (whose labels are parentLabels) from the server, bypassing the cache. It
+// is the answer while the ignorechilds.gns.tsm.tanzu.vmware.com informer has not finished its initial list, when the
+// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
+// cannot tell whether children exist, and must not assume they do not.
+func (c *Clientset) serverChildrenGnsGnsIgnoreChild(ctx context.Context,
+	parentLabels map[string]string) ([]basegnstsmtanzuvmwarecomv1.IgnoreChild, error) {
+	opts, err := childListOptions(parentLabels, "gnses.gns.tsm.tanzu.vmware.com")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+	}
+	opts.Limit = 0
+	list, err := c.baseClient.GnsTsmV1().IgnoreChilds().List(ctx, opts)
+	if err != nil {
+		return nil, fmt.Errorf("%w: listing ignorechilds.gns.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	}
+	return list.Items, nil
+}
+
+// childNamesGnsGnsIgnoreChild returns the hashed names of the IgnoreChild children
+// of the GnsGns named hashedName (whose labels are parentLabels). Once the ignorechilds.gns.tsm.tanzu.vmware.com
+// informer has synced they come from the parent/child cache; until then the cache may be missing
+// children, so the server is asked instead.
+func (c *Clientset) childNamesGnsGnsIgnoreChild(ctx context.Context,
+	hashedName string, parentLabels map[string]string) ([]string, error) {
+	if !cacheCold("ignorechilds.gns.tsm.tanzu.vmware.com") {
+		return GetChildren("gnses.gns.tsm.tanzu.vmware.com", hashedName, "ignorechilds.gns.tsm.tanzu.vmware.com"), nil
+	}
+	logger.Debugf("[childNames] ignorechilds.gns.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
+	items, err := c.serverChildrenGnsGnsIgnoreChild(ctx, parentLabels)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(items))
+	for i := range items {
+		names = append(names, items[i].GetName())
+	}
+	return names, nil
+}
+
+// serverChildrenGnsGnsFoo lists the Foo children of a
+// GnsGns (whose labels are parentLabels) from the server, bypassing the cache. It
+// is the answer while the foos.gns.tsm.tanzu.vmware.com informer has not finished its initial list, when the
+// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
+// cannot tell whether children exist, and must not assume they do not.
+func (c *Clientset) serverChildrenGnsGnsFoo(ctx context.Context,
+	parentLabels map[string]string) ([]basegnstsmtanzuvmwarecomv1.Foo, error) {
+	opts, err := childListOptions(parentLabels, "gnses.gns.tsm.tanzu.vmware.com")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+	}
+	opts.Limit = 0
+	list, err := c.baseClient.GnsTsmV1().Foos().List(ctx, opts)
+	if err != nil {
+		return nil, fmt.Errorf("%w: listing foos.gns.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	}
+	return list.Items, nil
+}
+
+// childNamesGnsGnsFoo returns the hashed names of the Foo children
+// of the GnsGns named hashedName (whose labels are parentLabels). Once the foos.gns.tsm.tanzu.vmware.com
+// informer has synced they come from the parent/child cache; until then the cache may be missing
+// children, so the server is asked instead.
+func (c *Clientset) childNamesGnsGnsFoo(ctx context.Context,
+	hashedName string, parentLabels map[string]string) ([]string, error) {
+	if !cacheCold("foos.gns.tsm.tanzu.vmware.com") {
+		return GetChildren("gnses.gns.tsm.tanzu.vmware.com", hashedName, "foos.gns.tsm.tanzu.vmware.com"), nil
+	}
+	logger.Debugf("[childNames] foos.gns.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
+	items, err := c.serverChildrenGnsGnsFoo(ctx, parentLabels)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(items))
+	for i := range items {
+		names = append(names, items[i].GetName())
+	}
+	return names, nil
+}
+
+// serverChildrenGnsGnsTestOptionalParentPathParamChild lists the TestOptionalParentPathParamChild children of a
+// GnsGns (whose labels are parentLabels) from the server, bypassing the cache. It
+// is the answer while the optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com informer has not finished its initial list, when the
+// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
+// cannot tell whether children exist, and must not assume they do not.
+func (c *Clientset) serverChildrenGnsGnsTestOptionalParentPathParamChild(ctx context.Context,
+	parentLabels map[string]string) ([]baseoptionalparentpathparamtsmtanzuvmwarecomv1.OptionalParentPathParam, error) {
+	opts, err := childListOptions(parentLabels, "gnses.gns.tsm.tanzu.vmware.com")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+	}
+	opts.Limit = 0
+	list, err := c.baseClient.OptionalparentpathparamTsmV1().OptionalParentPathParams().List(ctx, opts)
+	if err != nil {
+		return nil, fmt.Errorf("%w: listing optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	}
+	return list.Items, nil
+}
+
+// childNamesGnsGnsTestOptionalParentPathParamChild returns the hashed names of the TestOptionalParentPathParamChild children
+// of the GnsGns named hashedName (whose labels are parentLabels). Once the optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com
+// informer has synced they come from the parent/child cache; until then the cache may be missing
+// children, so the server is asked instead.
+func (c *Clientset) childNamesGnsGnsTestOptionalParentPathParamChild(ctx context.Context,
+	hashedName string, parentLabels map[string]string) ([]string, error) {
+	if !cacheCold("optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com") {
+		return GetChildren("gnses.gns.tsm.tanzu.vmware.com", hashedName, "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com"), nil
+	}
+	logger.Debugf("[childNames] optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
+	items, err := c.serverChildrenGnsGnsTestOptionalParentPathParamChild(ctx, parentLabels)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(items))
+	for i := range items {
+		names = append(names, items[i].GetName())
+	}
+	return names, nil
 }
 
 // CreateGnsByName creates object in the database without hashing the name.
@@ -6726,7 +7653,9 @@ func (group *GnsTsmV1) UpdateGnsByName(ctx context.Context,
 func (group *GnsTsmV1) ListGnses(ctx context.Context,
 	opts metav1.ListOptions) (result []*GnsGns, err error) {
 	key := "gnses.gns.tsm.tanzu.vmware.com"
-	if s, ok := subscriptionMap.Load(key); ok {
+	// Served from the cache only once it has synced; before that it would be empty or partial,
+	// so the server answers (honouring opts). The cache is not consulted for opts either way.
+	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
 		items := s.(subscription).informer.GetStore().List()
 		result = make([]*GnsGns, len(items))
 		for k, v := range items {
@@ -6821,9 +7750,15 @@ func (obj *GnsGns) GetParent(ctx context.Context) (result *ConfigConfig, err err
 type GnsGnsGnsServiceGroups struct {
 	client           *Clientset
 	GnsServiceGroups []basegnstsmtanzuvmwarecomv1.Child
+	// err is set when the children could not be listed reliably (see ErrCacheNotSynced);
+	// Next returns it.
+	err error
 }
 
 func (n *GnsGnsGnsServiceGroups) Next(ctx context.Context) (*ServicegroupSvcGroup, error) {
+	if n.err != nil {
+		return nil, n.err
+	}
 	for index, child := range n.GnsServiceGroups {
 		logger.Debugf("[GnsGnsGnsServiceGroups Next] Get next GnsServiceGroups with name %s", child.Name)
 		obj, err := n.client.Servicegroup().GetSvcGroupByName(ctx, child.Name)
@@ -6843,11 +7778,18 @@ func (n *GnsGnsGnsServiceGroups) Next(ctx context.Context) (*ServicegroupSvcGrou
 	return nil, nil
 }
 
-// GetAllGnsServiceGroupsIter returns an iterator for all children of given type
+// GetAllGnsServiceGroupsIter returns an iterator for all children of given type. While the
+// svcgroups.servicegroup.tsm.tanzu.vmware.com cache has not synced the children are listed from the server; if that fails the
+// iterator's Next returns an error wrapping ErrCacheNotSynced.
 func (obj *GnsGns) GetAllGnsServiceGroupsIter(ctx context.Context) (
 	result GnsGnsGnsServiceGroups) {
 	result.client = obj.client
-	for _, v := range GetChildren("gnses.gns.tsm.tanzu.vmware.com", obj.Name, "svcgroups.servicegroup.tsm.tanzu.vmware.com") {
+	names, err := obj.client.childNamesGnsGnsGnsServiceGroups(ctx, obj.Name, obj.GetLabels())
+	if err != nil {
+		result.err = err
+		return
+	}
+	for _, v := range names {
 		result.GnsServiceGroups = append(result.GnsServiceGroups, basegnstsmtanzuvmwarecomv1.Child{
 			Group: "servicegroup.tsm.tanzu.vmware.com",
 			Kind:  "SvcGroup",
@@ -6857,9 +7799,24 @@ func (obj *GnsGns) GetAllGnsServiceGroupsIter(ctx context.Context) (
 	return
 }
 
-// GetAllGnsServiceGroups returns all children of a given type
+// GetAllGnsServiceGroups returns all children of a given type. While the svcgroups.servicegroup.tsm.tanzu.vmware.com cache
+// has not synced the children are read from the server, and a failure to do so is an error
+// wrapping ErrCacheNotSynced rather than an empty result.
 func (obj *GnsGns) GetAllGnsServiceGroups(ctx context.Context) (
 	result []*ServicegroupSvcGroup, err error) {
+	if cacheCold("svcgroups.servicegroup.tsm.tanzu.vmware.com") {
+		items, err := obj.client.serverChildrenGnsGnsGnsServiceGroups(ctx, obj.GetLabels())
+		if err != nil {
+			return nil, err
+		}
+		for i := range items {
+			result = append(result, &ServicegroupSvcGroup{
+				client:   obj.client,
+				SvcGroup: &items[i],
+			})
+		}
+		return result, nil
+	}
 	for _, v := range GetChildren("gnses.gns.tsm.tanzu.vmware.com", obj.Name, "svcgroups.servicegroup.tsm.tanzu.vmware.com") {
 		logger.Debugf("[GnsGns GetAllGnsServiceGroups] Get next GnsServiceGroups with name %s", v)
 		l, err := obj.client.Servicegroup().GetSvcGroupByName(ctx, v)
@@ -6882,13 +7839,19 @@ func (obj *GnsGns) GetGnsServiceGroups(ctx context.Context,
 	parentLabels["gnses.gns.tsm.tanzu.vmware.com"] = obj.DisplayName()
 	childHashName := helper.GetHashedName("svcgroups.servicegroup.tsm.tanzu.vmware.com", parentLabels, displayName)
 	logger.Debugf("[GetGnsServiceGroups] in GnsGns with name %s, displayName %s, parentLabels %#v", childHashName, displayName, parentLabels)
-	if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", obj.Name, "svcgroups.servicegroup.tsm.tanzu.vmware.com", childHashName) == false {
+	// Until the child type's cache has synced it may be missing children, so its answer is not
+	// authoritative: the server decides.
+	cold := cacheCold("svcgroups.servicegroup.tsm.tanzu.vmware.com")
+	if !cold && IsChildExists("gnses.gns.tsm.tanzu.vmware.com", obj.Name, "svcgroups.servicegroup.tsm.tanzu.vmware.com", childHashName) == false {
 		logger.Debugf("[GetGnsServiceGroups] ChildNotFound GnsServiceGroups with name %s, displayName %s ", childHashName, displayName)
 		return nil, NewChildNotFound(obj.DisplayName(), "Gns.Gns", "GnsServiceGroups", displayName)
 	}
 
 	logger.Debugf("[GetGnsServiceGroups] invoke GetSvcGroupByName name %s, displayName %s", childHashName, displayName)
 	result, err = obj.client.Servicegroup().GetSvcGroupByName(ctx, childHashName)
+	if cold && errors.IsNotFound(err) {
+		return nil, NewChildNotFound(obj.DisplayName(), "Gns.Gns", "GnsServiceGroups", displayName)
+	}
 	return
 }
 
@@ -6933,11 +7896,15 @@ func (obj *GnsGns) DeleteGnsServiceGroups(ctx context.Context, displayName strin
 	}
 	parentLabels["gnses.gns.tsm.tanzu.vmware.com"] = obj.DisplayName()
 	childHashName := helper.GetHashedName("svcgroups.servicegroup.tsm.tanzu.vmware.com", parentLabels, displayName)
-	if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", obj.Name, "svcgroups.servicegroup.tsm.tanzu.vmware.com", childHashName) == false {
+	cold := cacheCold("svcgroups.servicegroup.tsm.tanzu.vmware.com")
+	if !cold && IsChildExists("gnses.gns.tsm.tanzu.vmware.com", obj.Name, "svcgroups.servicegroup.tsm.tanzu.vmware.com", childHashName) == false {
 		return NewChildNotFound(obj.DisplayName(), "Gns.Gns", "GnsServiceGroups", displayName)
 	}
 
 	err = obj.client.Servicegroup().DeleteSvcGroupByName(ctx, childHashName)
+	if cold && errors.IsNotFound(err) {
+		return NewChildNotFound(obj.DisplayName(), "Gns.Gns", "GnsServiceGroups", displayName)
+	}
 	if err != nil {
 		return err
 	}
@@ -6952,7 +7919,10 @@ func (obj *GnsGns) DeleteGnsServiceGroups(ctx context.Context, displayName strin
 // GetGnsAccessControlPolicy returns child of given type
 func (obj *GnsGns) GetGnsAccessControlPolicy(ctx context.Context) (
 	result *PolicypkgAccessControlPolicy, err error) {
-	children := GetChildren("gnses.gns.tsm.tanzu.vmware.com", obj.Name, "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com")
+	children, err := obj.client.childNamesGnsGnsGnsAccessControlPolicy(ctx, obj.Name, obj.GetLabels())
+	if err != nil {
+		return nil, err
+	}
 	if len(children) == 0 {
 		return nil, NewChildNotFound(obj.DisplayName(), "Gns.Gns", "GnsAccessControlPolicy")
 	}
@@ -6992,7 +7962,10 @@ func (obj *GnsGns) AddGnsAccessControlPolicy(ctx context.Context,
 // and parents names and deletes it.
 
 func (obj *GnsGns) DeleteGnsAccessControlPolicy(ctx context.Context) (err error) {
-	children := GetChildren("gnses.gns.tsm.tanzu.vmware.com", obj.Name, "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com")
+	children, err := obj.client.childNamesGnsGnsGnsAccessControlPolicy(ctx, obj.Name, obj.GetLabels())
+	if err != nil {
+		return err
+	}
 	if len(children) > 1 {
 		logger.Panicf("[ DeleteGnsAccessControlPolicy] Cannot have more than 1 unnamed link for object %s. Current children %d", obj.GetName(), len(children))
 	}
@@ -7016,7 +7989,10 @@ func (obj *GnsGns) DeleteGnsAccessControlPolicy(ctx context.Context) (err error)
 // GetFooChild returns child of given type
 func (obj *GnsGns) GetFooChild(ctx context.Context) (
 	result *GnsBarChild, err error) {
-	children := GetChildren("gnses.gns.tsm.tanzu.vmware.com", obj.Name, "barchilds.gns.tsm.tanzu.vmware.com")
+	children, err := obj.client.childNamesGnsGnsFooChild(ctx, obj.Name, obj.GetLabels())
+	if err != nil {
+		return nil, err
+	}
 	if len(children) == 0 {
 		return nil, NewChildNotFound(obj.DisplayName(), "Gns.Gns", "FooChild")
 	}
@@ -7062,7 +8038,10 @@ func (obj *GnsGns) AddFooChild(ctx context.Context,
 // and parents names and deletes it.
 
 func (obj *GnsGns) DeleteFooChild(ctx context.Context) (err error) {
-	children := GetChildren("gnses.gns.tsm.tanzu.vmware.com", obj.Name, "barchilds.gns.tsm.tanzu.vmware.com")
+	children, err := obj.client.childNamesGnsGnsFooChild(ctx, obj.Name, obj.GetLabels())
+	if err != nil {
+		return err
+	}
 	if len(children) > 1 {
 		logger.Panicf("[ DeleteFooChild] Cannot have more than 1 unnamed link for object %s. Current children %d", obj.GetName(), len(children))
 	}
@@ -7086,7 +8065,10 @@ func (obj *GnsGns) DeleteFooChild(ctx context.Context) (err error) {
 // GetIgnoreChild returns child of given type
 func (obj *GnsGns) GetIgnoreChild(ctx context.Context) (
 	result *GnsIgnoreChild, err error) {
-	children := GetChildren("gnses.gns.tsm.tanzu.vmware.com", obj.Name, "ignorechilds.gns.tsm.tanzu.vmware.com")
+	children, err := obj.client.childNamesGnsGnsIgnoreChild(ctx, obj.Name, obj.GetLabels())
+	if err != nil {
+		return nil, err
+	}
 	if len(children) == 0 {
 		return nil, NewChildNotFound(obj.DisplayName(), "Gns.Gns", "IgnoreChild")
 	}
@@ -7126,7 +8108,10 @@ func (obj *GnsGns) AddIgnoreChild(ctx context.Context,
 // and parents names and deletes it.
 
 func (obj *GnsGns) DeleteIgnoreChild(ctx context.Context) (err error) {
-	children := GetChildren("gnses.gns.tsm.tanzu.vmware.com", obj.Name, "ignorechilds.gns.tsm.tanzu.vmware.com")
+	children, err := obj.client.childNamesGnsGnsIgnoreChild(ctx, obj.Name, obj.GetLabels())
+	if err != nil {
+		return err
+	}
 	if len(children) > 1 {
 		logger.Panicf("[ DeleteIgnoreChild] Cannot have more than 1 unnamed link for object %s. Current children %d", obj.GetName(), len(children))
 	}
@@ -7150,7 +8135,10 @@ func (obj *GnsGns) DeleteIgnoreChild(ctx context.Context) (err error) {
 // GetFoo returns child of given type
 func (obj *GnsGns) GetFoo(ctx context.Context) (
 	result *GnsFoo, err error) {
-	children := GetChildren("gnses.gns.tsm.tanzu.vmware.com", obj.Name, "foos.gns.tsm.tanzu.vmware.com")
+	children, err := obj.client.childNamesGnsGnsFoo(ctx, obj.Name, obj.GetLabels())
+	if err != nil {
+		return nil, err
+	}
 	if len(children) == 0 {
 		return nil, NewChildNotFound(obj.DisplayName(), "Gns.Gns", "Foo")
 	}
@@ -7190,7 +8178,10 @@ func (obj *GnsGns) AddFoo(ctx context.Context,
 // and parents names and deletes it.
 
 func (obj *GnsGns) DeleteFoo(ctx context.Context) (err error) {
-	children := GetChildren("gnses.gns.tsm.tanzu.vmware.com", obj.Name, "foos.gns.tsm.tanzu.vmware.com")
+	children, err := obj.client.childNamesGnsGnsFoo(ctx, obj.Name, obj.GetLabels())
+	if err != nil {
+		return err
+	}
 	if len(children) > 1 {
 		logger.Panicf("[ DeleteFoo] Cannot have more than 1 unnamed link for object %s. Current children %d", obj.GetName(), len(children))
 	}
@@ -7214,9 +8205,15 @@ func (obj *GnsGns) DeleteFoo(ctx context.Context) (err error) {
 type GnsGnsTestOptionalParentPathParamChild struct {
 	client                           *Clientset
 	TestOptionalParentPathParamChild []basegnstsmtanzuvmwarecomv1.Child
+	// err is set when the children could not be listed reliably (see ErrCacheNotSynced);
+	// Next returns it.
+	err error
 }
 
 func (n *GnsGnsTestOptionalParentPathParamChild) Next(ctx context.Context) (*OptionalparentpathparamOptionalParentPathParam, error) {
+	if n.err != nil {
+		return nil, n.err
+	}
 	for index, child := range n.TestOptionalParentPathParamChild {
 		logger.Debugf("[GnsGnsTestOptionalParentPathParamChild Next] Get next TestOptionalParentPathParamChild with name %s", child.Name)
 		obj, err := n.client.Optionalparentpathparam().GetOptionalParentPathParamByName(ctx, child.Name)
@@ -7236,11 +8233,18 @@ func (n *GnsGnsTestOptionalParentPathParamChild) Next(ctx context.Context) (*Opt
 	return nil, nil
 }
 
-// GetAllTestOptionalParentPathParamChildIter returns an iterator for all children of given type
+// GetAllTestOptionalParentPathParamChildIter returns an iterator for all children of given type. While the
+// optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com cache has not synced the children are listed from the server; if that fails the
+// iterator's Next returns an error wrapping ErrCacheNotSynced.
 func (obj *GnsGns) GetAllTestOptionalParentPathParamChildIter(ctx context.Context) (
 	result GnsGnsTestOptionalParentPathParamChild) {
 	result.client = obj.client
-	for _, v := range GetChildren("gnses.gns.tsm.tanzu.vmware.com", obj.Name, "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com") {
+	names, err := obj.client.childNamesGnsGnsTestOptionalParentPathParamChild(ctx, obj.Name, obj.GetLabels())
+	if err != nil {
+		result.err = err
+		return
+	}
+	for _, v := range names {
 		result.TestOptionalParentPathParamChild = append(result.TestOptionalParentPathParamChild, basegnstsmtanzuvmwarecomv1.Child{
 			Group: "optionalparentpathparam.tsm.tanzu.vmware.com",
 			Kind:  "OptionalParentPathParam",
@@ -7250,9 +8254,24 @@ func (obj *GnsGns) GetAllTestOptionalParentPathParamChildIter(ctx context.Contex
 	return
 }
 
-// GetAllTestOptionalParentPathParamChild returns all children of a given type
+// GetAllTestOptionalParentPathParamChild returns all children of a given type. While the optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com cache
+// has not synced the children are read from the server, and a failure to do so is an error
+// wrapping ErrCacheNotSynced rather than an empty result.
 func (obj *GnsGns) GetAllTestOptionalParentPathParamChild(ctx context.Context) (
 	result []*OptionalparentpathparamOptionalParentPathParam, err error) {
+	if cacheCold("optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com") {
+		items, err := obj.client.serverChildrenGnsGnsTestOptionalParentPathParamChild(ctx, obj.GetLabels())
+		if err != nil {
+			return nil, err
+		}
+		for i := range items {
+			result = append(result, &OptionalparentpathparamOptionalParentPathParam{
+				client:                  obj.client,
+				OptionalParentPathParam: &items[i],
+			})
+		}
+		return result, nil
+	}
 	for _, v := range GetChildren("gnses.gns.tsm.tanzu.vmware.com", obj.Name, "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com") {
 		logger.Debugf("[GnsGns GetAllTestOptionalParentPathParamChild] Get next TestOptionalParentPathParamChild with name %s", v)
 		l, err := obj.client.Optionalparentpathparam().GetOptionalParentPathParamByName(ctx, v)
@@ -7275,13 +8294,19 @@ func (obj *GnsGns) GetTestOptionalParentPathParamChild(ctx context.Context,
 	parentLabels["gnses.gns.tsm.tanzu.vmware.com"] = obj.DisplayName()
 	childHashName := helper.GetHashedName("optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com", parentLabels, displayName)
 	logger.Debugf("[GetTestOptionalParentPathParamChild] in GnsGns with name %s, displayName %s, parentLabels %#v", childHashName, displayName, parentLabels)
-	if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", obj.Name, "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com", childHashName) == false {
+	// Until the child type's cache has synced it may be missing children, so its answer is not
+	// authoritative: the server decides.
+	cold := cacheCold("optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com")
+	if !cold && IsChildExists("gnses.gns.tsm.tanzu.vmware.com", obj.Name, "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com", childHashName) == false {
 		logger.Debugf("[GetTestOptionalParentPathParamChild] ChildNotFound TestOptionalParentPathParamChild with name %s, displayName %s ", childHashName, displayName)
 		return nil, NewChildNotFound(obj.DisplayName(), "Gns.Gns", "TestOptionalParentPathParamChild", displayName)
 	}
 
 	logger.Debugf("[GetTestOptionalParentPathParamChild] invoke GetOptionalParentPathParamByName name %s, displayName %s", childHashName, displayName)
 	result, err = obj.client.Optionalparentpathparam().GetOptionalParentPathParamByName(ctx, childHashName)
+	if cold && errors.IsNotFound(err) {
+		return nil, NewChildNotFound(obj.DisplayName(), "Gns.Gns", "TestOptionalParentPathParamChild", displayName)
+	}
 	return
 }
 
@@ -7326,11 +8351,15 @@ func (obj *GnsGns) DeleteTestOptionalParentPathParamChild(ctx context.Context, d
 	}
 	parentLabels["gnses.gns.tsm.tanzu.vmware.com"] = obj.DisplayName()
 	childHashName := helper.GetHashedName("optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com", parentLabels, displayName)
-	if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", obj.Name, "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com", childHashName) == false {
+	cold := cacheCold("optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com")
+	if !cold && IsChildExists("gnses.gns.tsm.tanzu.vmware.com", obj.Name, "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com", childHashName) == false {
 		return NewChildNotFound(obj.DisplayName(), "Gns.Gns", "TestOptionalParentPathParamChild", displayName)
 	}
 
 	err = obj.client.Optionalparentpathparam().DeleteOptionalParentPathParamByName(ctx, childHashName)
+	if cold && errors.IsNotFound(err) {
+		return NewChildNotFound(obj.DisplayName(), "Gns.Gns", "TestOptionalParentPathParamChild", displayName)
+	}
 	if err != nil {
 		return err
 	}
@@ -7414,11 +8443,40 @@ func (c *gnsGnsTsmV1Chainer) Subscribe() {
 	if _, ok := subscriptionMap.Load(key); !ok {
 		informer := informergnstsmtanzuvmwarecomv1.NewGnsInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
+}
+
+// HasSynced reports whether this type's informer has listed every existing object and the
+// client has recorded each in its parent/child cache, so lookups of this type and of the
+// children of other types served from the cache are complete. It is false while the initial list
+// is pending and while the type is not subscribed; once true it stays true. Pass the method
+// value to Clientset.WaitForCacheSync, and gate anything that treats a missing object as deleted
+// on it.
+func (c *gnsGnsTsmV1Chainer) HasSynced() bool {
+	s, ok := subscriptionMap.Load("gnses.gns.tsm.tanzu.vmware.com")
+	return ok && s.(subscription).hasSynced()
+}
+
+// link registers the client's own handler for the type: it keeps the parent/child cache in step
+// with the informer, and its registration is what HasSynced reports. It is called once, when the
+// informer is created.
+func (c *gnsGnsTsmV1Chainer) link(key string, informer cache.SharedIndexInformer) {
+	var (
+		reg cache.ResourceEventHandlerRegistration
+		err error
+	)
+
+	reg, err = c.RegisterAddCallback(c.addCallback)
+	if err == nil {
+		_, err = c.RegisterDeleteCallback(c.deleteCallback)
+	}
+
+	if err != nil {
+		logger.Errorf("[link] registering the cache handler for gnses.gns.tsm.tanzu.vmware.com failed: %v", err)
+		return
+	}
+	setSyncRegistration(key, reg)
 }
 
 func (c *gnsGnsTsmV1Chainer) Unsubscribe() {
@@ -7473,10 +8531,7 @@ func (c *gnsGnsTsmV1Chainer) RegisterEventHandler(addCB func(obj *GnsGns), updat
 		fmt.Println("Informer doesn't exists for GnsGns, so creating a new one")
 		informer = informergnstsmtanzuvmwarecomv1.NewGnsInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -7490,24 +8545,24 @@ func (c *gnsGnsTsmV1Chainer) RegisterEventHandler(addCB func(obj *GnsGns), updat
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterEventHandler AddFunc] Parent not found for gnses.gns.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist in the server", nc.Gns.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterEventHandler AddFunc] Fetching parent for gnses.gns.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.Gns.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
+
 			if parent == nil {
-				hashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["configs.config.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Config().ForceReadConfigByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+				panic(fmt.Sprintf("[RegisterEventHandler AddFunc] Parent not found for gnses.gns.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.Gns.Name))
 			}
+
 			if !IsChildExists("configs.config.tsm.tanzu.vmware.com", parent.Name, "gnses.gns.tsm.tanzu.vmware.com", nc.Name) {
 				AddChild("configs.config.tsm.tanzu.vmware.com", parent.Name, "gnses.gns.tsm.tanzu.vmware.com", nc.Name)
 			}
@@ -7535,33 +8590,9 @@ func (c *gnsGnsTsmV1Chainer) RegisterEventHandler(addCB func(obj *GnsGns), updat
 			}
 			logger.Debugf("[RegisterEventHandler DeleteFunc] Got Delete event for gnses.gns.tsm.tanzu.vmware.com name %s", nc.Gns.Name)
 
-			var parent *ConfigConfig
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["configs.config.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Config().ForceReadConfigByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-
-			if IsChildExists("configs.config.tsm.tanzu.vmware.com", parent.Name, "gnses.gns.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("configs.config.tsm.tanzu.vmware.com", parent.Name, "gnses.gns.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Gns.Labels, nc.Gns.Labels["configs.config.tsm.tanzu.vmware.com"])
+			if IsChildExists("configs.config.tsm.tanzu.vmware.com", parentHashedName, "gnses.gns.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("configs.config.tsm.tanzu.vmware.com", parentHashedName, "gnses.gns.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			deleteCB(nc)
@@ -7587,10 +8618,7 @@ func (c *gnsGnsTsmV1Chainer) RegisterAddCallback(cbfn func(obj *GnsGns)) (cache.
 		fmt.Println("Informer doesn't exists for GnsGns, so creating a new one")
 		informer = informergnstsmtanzuvmwarecomv1.NewGnsInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -7605,24 +8633,22 @@ func (c *gnsGnsTsmV1Chainer) RegisterAddCallback(cbfn func(obj *GnsGns)) (cache.
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterAddCallback] Parent not found for gnses.gns.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist", nc.Gns.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterAddCallback] Fetching parent for gnses.gns.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.Gns.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["configs.config.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Config().ForceReadConfigByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
 
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+			if parent == nil {
+				panic(fmt.Sprintf("[RegisterAddCallback] Parent not found for gnses.gns.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.Gns.Name))
 			}
 
 			if !IsChildExists("configs.config.tsm.tanzu.vmware.com", parent.Name, "gnses.gns.tsm.tanzu.vmware.com", nc.Name) {
@@ -7653,10 +8679,7 @@ func (c *gnsGnsTsmV1Chainer) RegisterUpdateCallback(cbfn func(oldObj, newObj *Gn
 		fmt.Println("Informer doesn't exists for GnsGns, so creating a new one")
 		informer = informergnstsmtanzuvmwarecomv1.NewGnsInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -7694,10 +8717,7 @@ func (c *gnsGnsTsmV1Chainer) RegisterDeleteCallback(cbfn func(obj *GnsGns)) (cac
 		fmt.Println("Informer doesn't exists for GnsGns, so creating a new one")
 		informer = informergnstsmtanzuvmwarecomv1.NewGnsInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -7708,34 +8728,9 @@ func (c *gnsGnsTsmV1Chainer) RegisterDeleteCallback(cbfn func(obj *GnsGns)) (cac
 			}
 			logger.Debugf("[RegisterDeleteCallback] Got Delete event for gnses.gns.tsm.tanzu.vmware.com name %s", nc.Gns.Name)
 
-			var parent *ConfigConfig
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-
-			if parent == nil {
-				hashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["configs.config.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Config().ForceReadConfigByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-			if IsChildExists("configs.config.tsm.tanzu.vmware.com", parent.Name, "gnses.gns.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("configs.config.tsm.tanzu.vmware.com", parent.Name, "gnses.gns.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Gns.Labels, nc.Gns.Labels["configs.config.tsm.tanzu.vmware.com"])
+			if IsChildExists("configs.config.tsm.tanzu.vmware.com", parentHashedName, "gnses.gns.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("configs.config.tsm.tanzu.vmware.com", parentHashedName, "gnses.gns.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			cbfn(nc)
@@ -8241,6 +9236,12 @@ func (group *GnsTsmV1) DeleteBarChildByName(ctx context.Context, hashedName stri
 		return err
 	}
 
+	if blocker, err := blockingDeferredDescendant(ctx, group.client.DynamicClient, "barchilds.gns.tsm.tanzu.vmware.com", result.GetLabels()); err != nil {
+		return err
+	} else if blocker != "" {
+		return fmt.Errorf("cannot be deleted as %s exists", blocker)
+	}
+
 	retryCount = 0
 	for {
 		err = group.client.baseClient.
@@ -8510,7 +9511,9 @@ func (group *GnsTsmV1) UpdateBarChildByName(ctx context.Context,
 func (group *GnsTsmV1) ListBarChilds(ctx context.Context,
 	opts metav1.ListOptions) (result []*GnsBarChild, err error) {
 	key := "barchilds.gns.tsm.tanzu.vmware.com"
-	if s, ok := subscriptionMap.Load(key); ok {
+	// Served from the cache only once it has synced; before that it would be empty or partial,
+	// so the server answers (honouring opts). The cache is not consulted for opts either way.
+	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
 		items := s.(subscription).informer.GetStore().List()
 		result = make([]*GnsBarChild, len(items))
 		for k, v := range items {
@@ -8580,11 +9583,40 @@ func (c *barchildGnsTsmV1Chainer) Subscribe() {
 	if _, ok := subscriptionMap.Load(key); !ok {
 		informer := informergnstsmtanzuvmwarecomv1.NewBarChildInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
+}
+
+// HasSynced reports whether this type's informer has listed every existing object and the
+// client has recorded each in its parent/child cache, so lookups of this type and of the
+// children of other types served from the cache are complete. It is false while the initial list
+// is pending and while the type is not subscribed; once true it stays true. Pass the method
+// value to Clientset.WaitForCacheSync, and gate anything that treats a missing object as deleted
+// on it.
+func (c *barchildGnsTsmV1Chainer) HasSynced() bool {
+	s, ok := subscriptionMap.Load("barchilds.gns.tsm.tanzu.vmware.com")
+	return ok && s.(subscription).hasSynced()
+}
+
+// link registers the client's own handler for the type: it keeps the parent/child cache in step
+// with the informer, and its registration is what HasSynced reports. It is called once, when the
+// informer is created.
+func (c *barchildGnsTsmV1Chainer) link(key string, informer cache.SharedIndexInformer) {
+	var (
+		reg cache.ResourceEventHandlerRegistration
+		err error
+	)
+
+	reg, err = c.RegisterAddCallback(c.addCallback)
+	if err == nil {
+		_, err = c.RegisterDeleteCallback(c.deleteCallback)
+	}
+
+	if err != nil {
+		logger.Errorf("[link] registering the cache handler for barchilds.gns.tsm.tanzu.vmware.com failed: %v", err)
+		return
+	}
+	setSyncRegistration(key, reg)
 }
 
 func (c *barchildGnsTsmV1Chainer) Unsubscribe() {
@@ -8639,10 +9671,7 @@ func (c *barchildGnsTsmV1Chainer) RegisterEventHandler(addCB func(obj *GnsBarChi
 		fmt.Println("Informer doesn't exists for GnsBarChild, so creating a new one")
 		informer = informergnstsmtanzuvmwarecomv1.NewBarChildInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -8656,24 +9685,24 @@ func (c *barchildGnsTsmV1Chainer) RegisterEventHandler(addCB func(obj *GnsBarChi
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterEventHandler AddFunc] Parent not found for barchilds.gns.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist in the server", nc.BarChild.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterEventHandler AddFunc] Fetching parent for barchilds.gns.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.BarChild.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
+
 			if parent == nil {
-				hashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["gnses.gns.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Gns().ForceReadGnsByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+				panic(fmt.Sprintf("[RegisterEventHandler AddFunc] Parent not found for barchilds.gns.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.BarChild.Name))
 			}
+
 			if !IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "barchilds.gns.tsm.tanzu.vmware.com", nc.Name) {
 				AddChild("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "barchilds.gns.tsm.tanzu.vmware.com", nc.Name)
 			}
@@ -8701,33 +9730,9 @@ func (c *barchildGnsTsmV1Chainer) RegisterEventHandler(addCB func(obj *GnsBarChi
 			}
 			logger.Debugf("[RegisterEventHandler DeleteFunc] Got Delete event for barchilds.gns.tsm.tanzu.vmware.com name %s", nc.BarChild.Name)
 
-			var parent *GnsGns
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["gnses.gns.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Gns().ForceReadGnsByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-
-			if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "barchilds.gns.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "barchilds.gns.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.BarChild.Labels, nc.BarChild.Labels["gnses.gns.tsm.tanzu.vmware.com"])
+			if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parentHashedName, "barchilds.gns.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parentHashedName, "barchilds.gns.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			deleteCB(nc)
@@ -8753,10 +9758,7 @@ func (c *barchildGnsTsmV1Chainer) RegisterAddCallback(cbfn func(obj *GnsBarChild
 		fmt.Println("Informer doesn't exists for GnsBarChild, so creating a new one")
 		informer = informergnstsmtanzuvmwarecomv1.NewBarChildInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -8771,24 +9773,22 @@ func (c *barchildGnsTsmV1Chainer) RegisterAddCallback(cbfn func(obj *GnsBarChild
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterAddCallback] Parent not found for barchilds.gns.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist", nc.BarChild.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterAddCallback] Fetching parent for barchilds.gns.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.BarChild.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["gnses.gns.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Gns().ForceReadGnsByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
 
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+			if parent == nil {
+				panic(fmt.Sprintf("[RegisterAddCallback] Parent not found for barchilds.gns.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.BarChild.Name))
 			}
 
 			if !IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "barchilds.gns.tsm.tanzu.vmware.com", nc.Name) {
@@ -8819,10 +9819,7 @@ func (c *barchildGnsTsmV1Chainer) RegisterUpdateCallback(cbfn func(oldObj, newOb
 		fmt.Println("Informer doesn't exists for GnsBarChild, so creating a new one")
 		informer = informergnstsmtanzuvmwarecomv1.NewBarChildInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -8860,10 +9857,7 @@ func (c *barchildGnsTsmV1Chainer) RegisterDeleteCallback(cbfn func(obj *GnsBarCh
 		fmt.Println("Informer doesn't exists for GnsBarChild, so creating a new one")
 		informer = informergnstsmtanzuvmwarecomv1.NewBarChildInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -8874,34 +9868,9 @@ func (c *barchildGnsTsmV1Chainer) RegisterDeleteCallback(cbfn func(obj *GnsBarCh
 			}
 			logger.Debugf("[RegisterDeleteCallback] Got Delete event for barchilds.gns.tsm.tanzu.vmware.com name %s", nc.BarChild.Name)
 
-			var parent *GnsGns
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-
-			if parent == nil {
-				hashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["gnses.gns.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Gns().ForceReadGnsByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-			if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "barchilds.gns.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "barchilds.gns.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.BarChild.Labels, nc.BarChild.Labels["gnses.gns.tsm.tanzu.vmware.com"])
+			if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parentHashedName, "barchilds.gns.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parentHashedName, "barchilds.gns.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			cbfn(nc)
@@ -9076,6 +10045,12 @@ func (group *GnsTsmV1) DeleteIgnoreChildByName(ctx context.Context, hashedName s
 
 	if result == nil {
 		return err
+	}
+
+	if blocker, err := blockingDeferredDescendant(ctx, group.client.DynamicClient, "ignorechilds.gns.tsm.tanzu.vmware.com", result.GetLabels()); err != nil {
+		return err
+	} else if blocker != "" {
+		return fmt.Errorf("cannot be deleted as %s exists", blocker)
 	}
 
 	retryCount = 0
@@ -9338,7 +10313,9 @@ func (group *GnsTsmV1) UpdateIgnoreChildByName(ctx context.Context,
 func (group *GnsTsmV1) ListIgnoreChilds(ctx context.Context,
 	opts metav1.ListOptions) (result []*GnsIgnoreChild, err error) {
 	key := "ignorechilds.gns.tsm.tanzu.vmware.com"
-	if s, ok := subscriptionMap.Load(key); ok {
+	// Served from the cache only once it has synced; before that it would be empty or partial,
+	// so the server answers (honouring opts). The cache is not consulted for opts either way.
+	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
 		items := s.(subscription).informer.GetStore().List()
 		result = make([]*GnsIgnoreChild, len(items))
 		for k, v := range items {
@@ -9408,11 +10385,40 @@ func (c *ignorechildGnsTsmV1Chainer) Subscribe() {
 	if _, ok := subscriptionMap.Load(key); !ok {
 		informer := informergnstsmtanzuvmwarecomv1.NewIgnoreChildInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
+}
+
+// HasSynced reports whether this type's informer has listed every existing object and the
+// client has recorded each in its parent/child cache, so lookups of this type and of the
+// children of other types served from the cache are complete. It is false while the initial list
+// is pending and while the type is not subscribed; once true it stays true. Pass the method
+// value to Clientset.WaitForCacheSync, and gate anything that treats a missing object as deleted
+// on it.
+func (c *ignorechildGnsTsmV1Chainer) HasSynced() bool {
+	s, ok := subscriptionMap.Load("ignorechilds.gns.tsm.tanzu.vmware.com")
+	return ok && s.(subscription).hasSynced()
+}
+
+// link registers the client's own handler for the type: it keeps the parent/child cache in step
+// with the informer, and its registration is what HasSynced reports. It is called once, when the
+// informer is created.
+func (c *ignorechildGnsTsmV1Chainer) link(key string, informer cache.SharedIndexInformer) {
+	var (
+		reg cache.ResourceEventHandlerRegistration
+		err error
+	)
+
+	reg, err = c.RegisterAddCallback(c.addCallback)
+	if err == nil {
+		_, err = c.RegisterDeleteCallback(c.deleteCallback)
+	}
+
+	if err != nil {
+		logger.Errorf("[link] registering the cache handler for ignorechilds.gns.tsm.tanzu.vmware.com failed: %v", err)
+		return
+	}
+	setSyncRegistration(key, reg)
 }
 
 func (c *ignorechildGnsTsmV1Chainer) Unsubscribe() {
@@ -9467,10 +10473,7 @@ func (c *ignorechildGnsTsmV1Chainer) RegisterEventHandler(addCB func(obj *GnsIgn
 		fmt.Println("Informer doesn't exists for GnsIgnoreChild, so creating a new one")
 		informer = informergnstsmtanzuvmwarecomv1.NewIgnoreChildInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -9484,24 +10487,24 @@ func (c *ignorechildGnsTsmV1Chainer) RegisterEventHandler(addCB func(obj *GnsIgn
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterEventHandler AddFunc] Parent not found for ignorechilds.gns.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist in the server", nc.IgnoreChild.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterEventHandler AddFunc] Fetching parent for ignorechilds.gns.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.IgnoreChild.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
+
 			if parent == nil {
-				hashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["gnses.gns.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Gns().ForceReadGnsByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+				panic(fmt.Sprintf("[RegisterEventHandler AddFunc] Parent not found for ignorechilds.gns.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.IgnoreChild.Name))
 			}
+
 			if !IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "ignorechilds.gns.tsm.tanzu.vmware.com", nc.Name) {
 				AddChild("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "ignorechilds.gns.tsm.tanzu.vmware.com", nc.Name)
 			}
@@ -9529,33 +10532,9 @@ func (c *ignorechildGnsTsmV1Chainer) RegisterEventHandler(addCB func(obj *GnsIgn
 			}
 			logger.Debugf("[RegisterEventHandler DeleteFunc] Got Delete event for ignorechilds.gns.tsm.tanzu.vmware.com name %s", nc.IgnoreChild.Name)
 
-			var parent *GnsGns
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["gnses.gns.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Gns().ForceReadGnsByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-
-			if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "ignorechilds.gns.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "ignorechilds.gns.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.IgnoreChild.Labels, nc.IgnoreChild.Labels["gnses.gns.tsm.tanzu.vmware.com"])
+			if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parentHashedName, "ignorechilds.gns.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parentHashedName, "ignorechilds.gns.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			deleteCB(nc)
@@ -9581,10 +10560,7 @@ func (c *ignorechildGnsTsmV1Chainer) RegisterAddCallback(cbfn func(obj *GnsIgnor
 		fmt.Println("Informer doesn't exists for GnsIgnoreChild, so creating a new one")
 		informer = informergnstsmtanzuvmwarecomv1.NewIgnoreChildInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -9599,24 +10575,22 @@ func (c *ignorechildGnsTsmV1Chainer) RegisterAddCallback(cbfn func(obj *GnsIgnor
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterAddCallback] Parent not found for ignorechilds.gns.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist", nc.IgnoreChild.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterAddCallback] Fetching parent for ignorechilds.gns.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.IgnoreChild.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["gnses.gns.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Gns().ForceReadGnsByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
 
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+			if parent == nil {
+				panic(fmt.Sprintf("[RegisterAddCallback] Parent not found for ignorechilds.gns.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.IgnoreChild.Name))
 			}
 
 			if !IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "ignorechilds.gns.tsm.tanzu.vmware.com", nc.Name) {
@@ -9647,10 +10621,7 @@ func (c *ignorechildGnsTsmV1Chainer) RegisterUpdateCallback(cbfn func(oldObj, ne
 		fmt.Println("Informer doesn't exists for GnsIgnoreChild, so creating a new one")
 		informer = informergnstsmtanzuvmwarecomv1.NewIgnoreChildInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -9688,10 +10659,7 @@ func (c *ignorechildGnsTsmV1Chainer) RegisterDeleteCallback(cbfn func(obj *GnsIg
 		fmt.Println("Informer doesn't exists for GnsIgnoreChild, so creating a new one")
 		informer = informergnstsmtanzuvmwarecomv1.NewIgnoreChildInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -9702,34 +10670,9 @@ func (c *ignorechildGnsTsmV1Chainer) RegisterDeleteCallback(cbfn func(obj *GnsIg
 			}
 			logger.Debugf("[RegisterDeleteCallback] Got Delete event for ignorechilds.gns.tsm.tanzu.vmware.com name %s", nc.IgnoreChild.Name)
 
-			var parent *GnsGns
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-
-			if parent == nil {
-				hashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["gnses.gns.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Gns().ForceReadGnsByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-			if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "ignorechilds.gns.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "ignorechilds.gns.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.IgnoreChild.Labels, nc.IgnoreChild.Labels["gnses.gns.tsm.tanzu.vmware.com"])
+			if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parentHashedName, "ignorechilds.gns.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parentHashedName, "ignorechilds.gns.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			cbfn(nc)
@@ -9904,6 +10847,12 @@ func (group *GnsTsmV1) DeleteDnsByName(ctx context.Context, hashedName string) (
 
 	if result == nil {
 		return err
+	}
+
+	if blocker, err := blockingDeferredDescendant(ctx, group.client.DynamicClient, "dnses.gns.tsm.tanzu.vmware.com", result.GetLabels()); err != nil {
+		return err
+	} else if blocker != "" {
+		return fmt.Errorf("cannot be deleted as %s exists", blocker)
 	}
 
 	retryCount = 0
@@ -10152,7 +11101,9 @@ func (group *GnsTsmV1) UpdateDnsByName(ctx context.Context,
 func (group *GnsTsmV1) ListDnses(ctx context.Context,
 	opts metav1.ListOptions) (result []*GnsDns, err error) {
 	key := "dnses.gns.tsm.tanzu.vmware.com"
-	if s, ok := subscriptionMap.Load(key); ok {
+	// Served from the cache only once it has synced; before that it would be empty or partial,
+	// so the server answers (honouring opts). The cache is not consulted for opts either way.
+	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
 		items := s.(subscription).informer.GetStore().List()
 		result = make([]*GnsDns, len(items))
 		for k, v := range items {
@@ -10222,11 +11173,40 @@ func (c *dnsGnsTsmV1Chainer) Subscribe() {
 	if _, ok := subscriptionMap.Load(key); !ok {
 		informer := informergnstsmtanzuvmwarecomv1.NewDnsInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
+}
+
+// HasSynced reports whether this type's informer has listed every existing object and the
+// client has recorded each in its parent/child cache, so lookups of this type and of the
+// children of other types served from the cache are complete. It is false while the initial list
+// is pending and while the type is not subscribed; once true it stays true. Pass the method
+// value to Clientset.WaitForCacheSync, and gate anything that treats a missing object as deleted
+// on it.
+func (c *dnsGnsTsmV1Chainer) HasSynced() bool {
+	s, ok := subscriptionMap.Load("dnses.gns.tsm.tanzu.vmware.com")
+	return ok && s.(subscription).hasSynced()
+}
+
+// link registers the client's own handler for the type: it keeps the parent/child cache in step
+// with the informer, and its registration is what HasSynced reports. It is called once, when the
+// informer is created.
+func (c *dnsGnsTsmV1Chainer) link(key string, informer cache.SharedIndexInformer) {
+	var (
+		reg cache.ResourceEventHandlerRegistration
+		err error
+	)
+
+	reg, err = c.RegisterAddCallback(c.addCallback)
+	if err == nil {
+		_, err = c.RegisterDeleteCallback(c.deleteCallback)
+	}
+
+	if err != nil {
+		logger.Errorf("[link] registering the cache handler for dnses.gns.tsm.tanzu.vmware.com failed: %v", err)
+		return
+	}
+	setSyncRegistration(key, reg)
 }
 
 func (c *dnsGnsTsmV1Chainer) Unsubscribe() {
@@ -10281,10 +11261,7 @@ func (c *dnsGnsTsmV1Chainer) RegisterEventHandler(addCB func(obj *GnsDns), updat
 		fmt.Println("Informer doesn't exists for GnsDns, so creating a new one")
 		informer = informergnstsmtanzuvmwarecomv1.NewDnsInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -10298,24 +11275,24 @@ func (c *dnsGnsTsmV1Chainer) RegisterEventHandler(addCB func(obj *GnsDns), updat
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterEventHandler AddFunc] Parent not found for dnses.gns.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist in the server", nc.Dns.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterEventHandler AddFunc] Fetching parent for dnses.gns.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.Dns.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
+
 			if parent == nil {
-				hashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["configs.config.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Config().ForceReadConfigByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+				panic(fmt.Sprintf("[RegisterEventHandler AddFunc] Parent not found for dnses.gns.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.Dns.Name))
 			}
+
 			if !IsChildExists("configs.config.tsm.tanzu.vmware.com", parent.Name, "dnses.gns.tsm.tanzu.vmware.com", nc.Name) {
 				AddChild("configs.config.tsm.tanzu.vmware.com", parent.Name, "dnses.gns.tsm.tanzu.vmware.com", nc.Name)
 			}
@@ -10343,33 +11320,9 @@ func (c *dnsGnsTsmV1Chainer) RegisterEventHandler(addCB func(obj *GnsDns), updat
 			}
 			logger.Debugf("[RegisterEventHandler DeleteFunc] Got Delete event for dnses.gns.tsm.tanzu.vmware.com name %s", nc.Dns.Name)
 
-			var parent *ConfigConfig
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["configs.config.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Config().ForceReadConfigByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-
-			if IsChildExists("configs.config.tsm.tanzu.vmware.com", parent.Name, "dnses.gns.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("configs.config.tsm.tanzu.vmware.com", parent.Name, "dnses.gns.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Dns.Labels, nc.Dns.Labels["configs.config.tsm.tanzu.vmware.com"])
+			if IsChildExists("configs.config.tsm.tanzu.vmware.com", parentHashedName, "dnses.gns.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("configs.config.tsm.tanzu.vmware.com", parentHashedName, "dnses.gns.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			deleteCB(nc)
@@ -10395,10 +11348,7 @@ func (c *dnsGnsTsmV1Chainer) RegisterAddCallback(cbfn func(obj *GnsDns)) (cache.
 		fmt.Println("Informer doesn't exists for GnsDns, so creating a new one")
 		informer = informergnstsmtanzuvmwarecomv1.NewDnsInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -10413,24 +11363,22 @@ func (c *dnsGnsTsmV1Chainer) RegisterAddCallback(cbfn func(obj *GnsDns)) (cache.
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterAddCallback] Parent not found for dnses.gns.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist", nc.Dns.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterAddCallback] Fetching parent for dnses.gns.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.Dns.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["configs.config.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Config().ForceReadConfigByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
 
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+			if parent == nil {
+				panic(fmt.Sprintf("[RegisterAddCallback] Parent not found for dnses.gns.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.Dns.Name))
 			}
 
 			if !IsChildExists("configs.config.tsm.tanzu.vmware.com", parent.Name, "dnses.gns.tsm.tanzu.vmware.com", nc.Name) {
@@ -10461,10 +11409,7 @@ func (c *dnsGnsTsmV1Chainer) RegisterUpdateCallback(cbfn func(oldObj, newObj *Gn
 		fmt.Println("Informer doesn't exists for GnsDns, so creating a new one")
 		informer = informergnstsmtanzuvmwarecomv1.NewDnsInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -10502,10 +11447,7 @@ func (c *dnsGnsTsmV1Chainer) RegisterDeleteCallback(cbfn func(obj *GnsDns)) (cac
 		fmt.Println("Informer doesn't exists for GnsDns, so creating a new one")
 		informer = informergnstsmtanzuvmwarecomv1.NewDnsInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -10516,34 +11458,9 @@ func (c *dnsGnsTsmV1Chainer) RegisterDeleteCallback(cbfn func(obj *GnsDns)) (cac
 			}
 			logger.Debugf("[RegisterDeleteCallback] Got Delete event for dnses.gns.tsm.tanzu.vmware.com name %s", nc.Dns.Name)
 
-			var parent *ConfigConfig
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-
-			if parent == nil {
-				hashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["configs.config.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Config().ForceReadConfigByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-			if IsChildExists("configs.config.tsm.tanzu.vmware.com", parent.Name, "dnses.gns.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("configs.config.tsm.tanzu.vmware.com", parent.Name, "dnses.gns.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Dns.Labels, nc.Dns.Labels["configs.config.tsm.tanzu.vmware.com"])
+			if IsChildExists("configs.config.tsm.tanzu.vmware.com", parentHashedName, "dnses.gns.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("configs.config.tsm.tanzu.vmware.com", parentHashedName, "dnses.gns.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			cbfn(nc)
@@ -10718,6 +11635,12 @@ func (group *OptionalparentpathparamTsmV1) DeleteOptionalParentPathParamByName(c
 
 	if result == nil {
 		return err
+	}
+
+	if blocker, err := blockingDeferredDescendant(ctx, group.client.DynamicClient, "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com", result.GetLabels()); err != nil {
+		return err
+	} else if blocker != "" {
+		return fmt.Errorf("cannot be deleted as %s exists", blocker)
 	}
 
 	retryCount = 0
@@ -10957,7 +11880,9 @@ func (group *OptionalparentpathparamTsmV1) UpdateOptionalParentPathParamByName(c
 func (group *OptionalparentpathparamTsmV1) ListOptionalParentPathParams(ctx context.Context,
 	opts metav1.ListOptions) (result []*OptionalparentpathparamOptionalParentPathParam, err error) {
 	key := "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com"
-	if s, ok := subscriptionMap.Load(key); ok {
+	// Served from the cache only once it has synced; before that it would be empty or partial,
+	// so the server answers (honouring opts). The cache is not consulted for opts either way.
+	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
 		items := s.(subscription).informer.GetStore().List()
 		result = make([]*OptionalparentpathparamOptionalParentPathParam, len(items))
 		for k, v := range items {
@@ -11027,11 +11952,40 @@ func (c *optionalparentpathparamOptionalparentpathparamTsmV1Chainer) Subscribe()
 	if _, ok := subscriptionMap.Load(key); !ok {
 		informer := informeroptionalparentpathparamtsmtanzuvmwarecomv1.NewOptionalParentPathParamInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
+}
+
+// HasSynced reports whether this type's informer has listed every existing object and the
+// client has recorded each in its parent/child cache, so lookups of this type and of the
+// children of other types served from the cache are complete. It is false while the initial list
+// is pending and while the type is not subscribed; once true it stays true. Pass the method
+// value to Clientset.WaitForCacheSync, and gate anything that treats a missing object as deleted
+// on it.
+func (c *optionalparentpathparamOptionalparentpathparamTsmV1Chainer) HasSynced() bool {
+	s, ok := subscriptionMap.Load("optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com")
+	return ok && s.(subscription).hasSynced()
+}
+
+// link registers the client's own handler for the type: it keeps the parent/child cache in step
+// with the informer, and its registration is what HasSynced reports. It is called once, when the
+// informer is created.
+func (c *optionalparentpathparamOptionalparentpathparamTsmV1Chainer) link(key string, informer cache.SharedIndexInformer) {
+	var (
+		reg cache.ResourceEventHandlerRegistration
+		err error
+	)
+
+	reg, err = c.RegisterAddCallback(c.addCallback)
+	if err == nil {
+		_, err = c.RegisterDeleteCallback(c.deleteCallback)
+	}
+
+	if err != nil {
+		logger.Errorf("[link] registering the cache handler for optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com failed: %v", err)
+		return
+	}
+	setSyncRegistration(key, reg)
 }
 
 func (c *optionalparentpathparamOptionalparentpathparamTsmV1Chainer) Unsubscribe() {
@@ -11086,10 +12040,7 @@ func (c *optionalparentpathparamOptionalparentpathparamTsmV1Chainer) RegisterEve
 		fmt.Println("Informer doesn't exists for OptionalparentpathparamOptionalParentPathParam, so creating a new one")
 		informer = informeroptionalparentpathparamtsmtanzuvmwarecomv1.NewOptionalParentPathParamInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -11103,24 +12054,24 @@ func (c *optionalparentpathparamOptionalparentpathparamTsmV1Chainer) RegisterEve
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterEventHandler AddFunc] Parent not found for optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist in the server", nc.OptionalParentPathParam.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterEventHandler AddFunc] Fetching parent for optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.OptionalParentPathParam.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
+
 			if parent == nil {
-				hashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["gnses.gns.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Gns().ForceReadGnsByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+				panic(fmt.Sprintf("[RegisterEventHandler AddFunc] Parent not found for optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.OptionalParentPathParam.Name))
 			}
+
 			if !IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com", nc.Name) {
 				AddChild("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com", nc.Name)
 			}
@@ -11148,33 +12099,9 @@ func (c *optionalparentpathparamOptionalparentpathparamTsmV1Chainer) RegisterEve
 			}
 			logger.Debugf("[RegisterEventHandler DeleteFunc] Got Delete event for optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com name %s", nc.OptionalParentPathParam.Name)
 
-			var parent *GnsGns
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["gnses.gns.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Gns().ForceReadGnsByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-
-			if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.OptionalParentPathParam.Labels, nc.OptionalParentPathParam.Labels["gnses.gns.tsm.tanzu.vmware.com"])
+			if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parentHashedName, "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parentHashedName, "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			deleteCB(nc)
@@ -11200,10 +12127,7 @@ func (c *optionalparentpathparamOptionalparentpathparamTsmV1Chainer) RegisterAdd
 		fmt.Println("Informer doesn't exists for OptionalparentpathparamOptionalParentPathParam, so creating a new one")
 		informer = informeroptionalparentpathparamtsmtanzuvmwarecomv1.NewOptionalParentPathParamInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -11218,24 +12142,22 @@ func (c *optionalparentpathparamOptionalparentpathparamTsmV1Chainer) RegisterAdd
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterAddCallback] Parent not found for optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist", nc.OptionalParentPathParam.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterAddCallback] Fetching parent for optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.OptionalParentPathParam.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["gnses.gns.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Gns().ForceReadGnsByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
 
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+			if parent == nil {
+				panic(fmt.Sprintf("[RegisterAddCallback] Parent not found for optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.OptionalParentPathParam.Name))
 			}
 
 			if !IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com", nc.Name) {
@@ -11266,10 +12188,7 @@ func (c *optionalparentpathparamOptionalparentpathparamTsmV1Chainer) RegisterUpd
 		fmt.Println("Informer doesn't exists for OptionalparentpathparamOptionalParentPathParam, so creating a new one")
 		informer = informeroptionalparentpathparamtsmtanzuvmwarecomv1.NewOptionalParentPathParamInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -11307,10 +12226,7 @@ func (c *optionalparentpathparamOptionalparentpathparamTsmV1Chainer) RegisterDel
 		fmt.Println("Informer doesn't exists for OptionalparentpathparamOptionalParentPathParam, so creating a new one")
 		informer = informeroptionalparentpathparamtsmtanzuvmwarecomv1.NewOptionalParentPathParamInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -11321,34 +12237,9 @@ func (c *optionalparentpathparamOptionalparentpathparamTsmV1Chainer) RegisterDel
 			}
 			logger.Debugf("[RegisterDeleteCallback] Got Delete event for optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com name %s", nc.OptionalParentPathParam.Name)
 
-			var parent *GnsGns
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-
-			if parent == nil {
-				hashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["gnses.gns.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Gns().ForceReadGnsByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-			if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.OptionalParentPathParam.Labels, nc.OptionalParentPathParam.Labels["gnses.gns.tsm.tanzu.vmware.com"])
+			if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parentHashedName, "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parentHashedName, "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			cbfn(nc)
@@ -11523,6 +12414,12 @@ func (group *ServicegroupTsmV1) DeleteSvcGroupByName(ctx context.Context, hashed
 
 	if result == nil {
 		return err
+	}
+
+	if blocker, err := blockingDeferredDescendant(ctx, group.client.DynamicClient, "svcgroups.servicegroup.tsm.tanzu.vmware.com", result.GetLabels()); err != nil {
+		return err
+	} else if blocker != "" {
+		return fmt.Errorf("cannot be deleted as %s exists", blocker)
 	}
 
 	retryCount = 0
@@ -11827,7 +12724,9 @@ func (group *ServicegroupTsmV1) UpdateSvcGroupByName(ctx context.Context,
 func (group *ServicegroupTsmV1) ListSvcGroups(ctx context.Context,
 	opts metav1.ListOptions) (result []*ServicegroupSvcGroup, err error) {
 	key := "svcgroups.servicegroup.tsm.tanzu.vmware.com"
-	if s, ok := subscriptionMap.Load(key); ok {
+	// Served from the cache only once it has synced; before that it would be empty or partial,
+	// so the server answers (honouring opts). The cache is not consulted for opts either way.
+	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
 		items := s.(subscription).informer.GetStore().List()
 		result = make([]*ServicegroupSvcGroup, len(items))
 		for k, v := range items {
@@ -11897,11 +12796,40 @@ func (c *svcgroupServicegroupTsmV1Chainer) Subscribe() {
 	if _, ok := subscriptionMap.Load(key); !ok {
 		informer := informerservicegrouptsmtanzuvmwarecomv1.NewSvcGroupInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
+}
+
+// HasSynced reports whether this type's informer has listed every existing object and the
+// client has recorded each in its parent/child cache, so lookups of this type and of the
+// children of other types served from the cache are complete. It is false while the initial list
+// is pending and while the type is not subscribed; once true it stays true. Pass the method
+// value to Clientset.WaitForCacheSync, and gate anything that treats a missing object as deleted
+// on it.
+func (c *svcgroupServicegroupTsmV1Chainer) HasSynced() bool {
+	s, ok := subscriptionMap.Load("svcgroups.servicegroup.tsm.tanzu.vmware.com")
+	return ok && s.(subscription).hasSynced()
+}
+
+// link registers the client's own handler for the type: it keeps the parent/child cache in step
+// with the informer, and its registration is what HasSynced reports. It is called once, when the
+// informer is created.
+func (c *svcgroupServicegroupTsmV1Chainer) link(key string, informer cache.SharedIndexInformer) {
+	var (
+		reg cache.ResourceEventHandlerRegistration
+		err error
+	)
+
+	reg, err = c.RegisterAddCallback(c.addCallback)
+	if err == nil {
+		_, err = c.RegisterDeleteCallback(c.deleteCallback)
+	}
+
+	if err != nil {
+		logger.Errorf("[link] registering the cache handler for svcgroups.servicegroup.tsm.tanzu.vmware.com failed: %v", err)
+		return
+	}
+	setSyncRegistration(key, reg)
 }
 
 func (c *svcgroupServicegroupTsmV1Chainer) Unsubscribe() {
@@ -11956,10 +12884,7 @@ func (c *svcgroupServicegroupTsmV1Chainer) RegisterEventHandler(addCB func(obj *
 		fmt.Println("Informer doesn't exists for ServicegroupSvcGroup, so creating a new one")
 		informer = informerservicegrouptsmtanzuvmwarecomv1.NewSvcGroupInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -11973,24 +12898,24 @@ func (c *svcgroupServicegroupTsmV1Chainer) RegisterEventHandler(addCB func(obj *
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterEventHandler AddFunc] Parent not found for svcgroups.servicegroup.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist in the server", nc.SvcGroup.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterEventHandler AddFunc] Fetching parent for svcgroups.servicegroup.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.SvcGroup.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
+
 			if parent == nil {
-				hashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["gnses.gns.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Gns().ForceReadGnsByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+				panic(fmt.Sprintf("[RegisterEventHandler AddFunc] Parent not found for svcgroups.servicegroup.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.SvcGroup.Name))
 			}
+
 			if !IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "svcgroups.servicegroup.tsm.tanzu.vmware.com", nc.Name) {
 				AddChild("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "svcgroups.servicegroup.tsm.tanzu.vmware.com", nc.Name)
 			}
@@ -12018,33 +12943,9 @@ func (c *svcgroupServicegroupTsmV1Chainer) RegisterEventHandler(addCB func(obj *
 			}
 			logger.Debugf("[RegisterEventHandler DeleteFunc] Got Delete event for svcgroups.servicegroup.tsm.tanzu.vmware.com name %s", nc.SvcGroup.Name)
 
-			var parent *GnsGns
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["gnses.gns.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Gns().ForceReadGnsByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-
-			if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "svcgroups.servicegroup.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "svcgroups.servicegroup.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.SvcGroup.Labels, nc.SvcGroup.Labels["gnses.gns.tsm.tanzu.vmware.com"])
+			if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parentHashedName, "svcgroups.servicegroup.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parentHashedName, "svcgroups.servicegroup.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			deleteCB(nc)
@@ -12070,10 +12971,7 @@ func (c *svcgroupServicegroupTsmV1Chainer) RegisterAddCallback(cbfn func(obj *Se
 		fmt.Println("Informer doesn't exists for ServicegroupSvcGroup, so creating a new one")
 		informer = informerservicegrouptsmtanzuvmwarecomv1.NewSvcGroupInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -12088,24 +12986,22 @@ func (c *svcgroupServicegroupTsmV1Chainer) RegisterAddCallback(cbfn func(obj *Se
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterAddCallback] Parent not found for svcgroups.servicegroup.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist", nc.SvcGroup.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterAddCallback] Fetching parent for svcgroups.servicegroup.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.SvcGroup.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["gnses.gns.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Gns().ForceReadGnsByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
 
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+			if parent == nil {
+				panic(fmt.Sprintf("[RegisterAddCallback] Parent not found for svcgroups.servicegroup.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.SvcGroup.Name))
 			}
 
 			if !IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "svcgroups.servicegroup.tsm.tanzu.vmware.com", nc.Name) {
@@ -12136,10 +13032,7 @@ func (c *svcgroupServicegroupTsmV1Chainer) RegisterUpdateCallback(cbfn func(oldO
 		fmt.Println("Informer doesn't exists for ServicegroupSvcGroup, so creating a new one")
 		informer = informerservicegrouptsmtanzuvmwarecomv1.NewSvcGroupInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -12177,10 +13070,7 @@ func (c *svcgroupServicegroupTsmV1Chainer) RegisterDeleteCallback(cbfn func(obj 
 		fmt.Println("Informer doesn't exists for ServicegroupSvcGroup, so creating a new one")
 		informer = informerservicegrouptsmtanzuvmwarecomv1.NewSvcGroupInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -12191,34 +13081,9 @@ func (c *svcgroupServicegroupTsmV1Chainer) RegisterDeleteCallback(cbfn func(obj 
 			}
 			logger.Debugf("[RegisterDeleteCallback] Got Delete event for svcgroups.servicegroup.tsm.tanzu.vmware.com name %s", nc.SvcGroup.Name)
 
-			var parent *GnsGns
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-
-			if parent == nil {
-				hashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["gnses.gns.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Gns().ForceReadGnsByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-			if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "svcgroups.servicegroup.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "svcgroups.servicegroup.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.SvcGroup.Labels, nc.SvcGroup.Labels["gnses.gns.tsm.tanzu.vmware.com"])
+			if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parentHashedName, "svcgroups.servicegroup.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parentHashedName, "svcgroups.servicegroup.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			cbfn(nc)
@@ -12393,6 +13258,12 @@ func (group *ServicegroupTsmV1) DeleteSvcGroupLinkInfoByName(ctx context.Context
 
 	if result == nil {
 		return err
+	}
+
+	if blocker, err := blockingDeferredDescendant(ctx, group.client.DynamicClient, "svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com", result.GetLabels()); err != nil {
+		return err
+	} else if blocker != "" {
+		return fmt.Errorf("cannot be deleted as %s exists", blocker)
 	}
 
 	retryCount = 0
@@ -12718,7 +13589,9 @@ func (group *ServicegroupTsmV1) UpdateSvcGroupLinkInfoByName(ctx context.Context
 func (group *ServicegroupTsmV1) ListSvcGroupLinkInfos(ctx context.Context,
 	opts metav1.ListOptions) (result []*ServicegroupSvcGroupLinkInfo, err error) {
 	key := "svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com"
-	if s, ok := subscriptionMap.Load(key); ok {
+	// Served from the cache only once it has synced; before that it would be empty or partial,
+	// so the server answers (honouring opts). The cache is not consulted for opts either way.
+	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
 		items := s.(subscription).informer.GetStore().List()
 		result = make([]*ServicegroupSvcGroupLinkInfo, len(items))
 		for k, v := range items {
@@ -12788,11 +13661,40 @@ func (c *svcgrouplinkinfoServicegroupTsmV1Chainer) Subscribe() {
 	if _, ok := subscriptionMap.Load(key); !ok {
 		informer := informerservicegrouptsmtanzuvmwarecomv1.NewSvcGroupLinkInfoInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
+}
+
+// HasSynced reports whether this type's informer has listed every existing object and the
+// client has recorded each in its parent/child cache, so lookups of this type and of the
+// children of other types served from the cache are complete. It is false while the initial list
+// is pending and while the type is not subscribed; once true it stays true. Pass the method
+// value to Clientset.WaitForCacheSync, and gate anything that treats a missing object as deleted
+// on it.
+func (c *svcgrouplinkinfoServicegroupTsmV1Chainer) HasSynced() bool {
+	s, ok := subscriptionMap.Load("svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com")
+	return ok && s.(subscription).hasSynced()
+}
+
+// link registers the client's own handler for the type: it keeps the parent/child cache in step
+// with the informer, and its registration is what HasSynced reports. It is called once, when the
+// informer is created.
+func (c *svcgrouplinkinfoServicegroupTsmV1Chainer) link(key string, informer cache.SharedIndexInformer) {
+	var (
+		reg cache.ResourceEventHandlerRegistration
+		err error
+	)
+
+	reg, err = c.RegisterAddCallback(c.addCallback)
+	if err == nil {
+		_, err = c.RegisterDeleteCallback(c.deleteCallback)
+	}
+
+	if err != nil {
+		logger.Errorf("[link] registering the cache handler for svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com failed: %v", err)
+		return
+	}
+	setSyncRegistration(key, reg)
 }
 
 func (c *svcgrouplinkinfoServicegroupTsmV1Chainer) Unsubscribe() {
@@ -12847,10 +13749,7 @@ func (c *svcgrouplinkinfoServicegroupTsmV1Chainer) RegisterEventHandler(addCB fu
 		fmt.Println("Informer doesn't exists for ServicegroupSvcGroupLinkInfo, so creating a new one")
 		informer = informerservicegrouptsmtanzuvmwarecomv1.NewSvcGroupLinkInfoInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -12864,24 +13763,24 @@ func (c *svcgrouplinkinfoServicegroupTsmV1Chainer) RegisterEventHandler(addCB fu
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterEventHandler AddFunc] Parent not found for svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist in the server", nc.SvcGroupLinkInfo.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterEventHandler AddFunc] Fetching parent for svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.SvcGroupLinkInfo.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
+
 			if parent == nil {
-				hashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["configs.config.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Config().ForceReadConfigByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+				panic(fmt.Sprintf("[RegisterEventHandler AddFunc] Parent not found for svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.SvcGroupLinkInfo.Name))
 			}
+
 			if !IsChildExists("configs.config.tsm.tanzu.vmware.com", parent.Name, "svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com", nc.Name) {
 				AddChild("configs.config.tsm.tanzu.vmware.com", parent.Name, "svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com", nc.Name)
 			}
@@ -12909,33 +13808,9 @@ func (c *svcgrouplinkinfoServicegroupTsmV1Chainer) RegisterEventHandler(addCB fu
 			}
 			logger.Debugf("[RegisterEventHandler DeleteFunc] Got Delete event for svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com name %s", nc.SvcGroupLinkInfo.Name)
 
-			var parent *ConfigConfig
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["configs.config.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Config().ForceReadConfigByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-
-			if IsChildExists("configs.config.tsm.tanzu.vmware.com", parent.Name, "svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("configs.config.tsm.tanzu.vmware.com", parent.Name, "svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.SvcGroupLinkInfo.Labels, nc.SvcGroupLinkInfo.Labels["configs.config.tsm.tanzu.vmware.com"])
+			if IsChildExists("configs.config.tsm.tanzu.vmware.com", parentHashedName, "svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("configs.config.tsm.tanzu.vmware.com", parentHashedName, "svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			deleteCB(nc)
@@ -12961,10 +13836,7 @@ func (c *svcgrouplinkinfoServicegroupTsmV1Chainer) RegisterAddCallback(cbfn func
 		fmt.Println("Informer doesn't exists for ServicegroupSvcGroupLinkInfo, so creating a new one")
 		informer = informerservicegrouptsmtanzuvmwarecomv1.NewSvcGroupLinkInfoInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -12979,24 +13851,22 @@ func (c *svcgrouplinkinfoServicegroupTsmV1Chainer) RegisterAddCallback(cbfn func
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterAddCallback] Parent not found for svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist", nc.SvcGroupLinkInfo.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterAddCallback] Fetching parent for svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.SvcGroupLinkInfo.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["configs.config.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Config().ForceReadConfigByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
 
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+			if parent == nil {
+				panic(fmt.Sprintf("[RegisterAddCallback] Parent not found for svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.SvcGroupLinkInfo.Name))
 			}
 
 			if !IsChildExists("configs.config.tsm.tanzu.vmware.com", parent.Name, "svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com", nc.Name) {
@@ -13027,10 +13897,7 @@ func (c *svcgrouplinkinfoServicegroupTsmV1Chainer) RegisterUpdateCallback(cbfn f
 		fmt.Println("Informer doesn't exists for ServicegroupSvcGroupLinkInfo, so creating a new one")
 		informer = informerservicegrouptsmtanzuvmwarecomv1.NewSvcGroupLinkInfoInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -13068,10 +13935,7 @@ func (c *svcgrouplinkinfoServicegroupTsmV1Chainer) RegisterDeleteCallback(cbfn f
 		fmt.Println("Informer doesn't exists for ServicegroupSvcGroupLinkInfo, so creating a new one")
 		informer = informerservicegrouptsmtanzuvmwarecomv1.NewSvcGroupLinkInfoInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -13082,34 +13946,9 @@ func (c *svcgrouplinkinfoServicegroupTsmV1Chainer) RegisterDeleteCallback(cbfn f
 			}
 			logger.Debugf("[RegisterDeleteCallback] Got Delete event for svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com name %s", nc.SvcGroupLinkInfo.Name)
 
-			var parent *ConfigConfig
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-
-			if parent == nil {
-				hashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["configs.config.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Config().ForceReadConfigByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-			if IsChildExists("configs.config.tsm.tanzu.vmware.com", parent.Name, "svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("configs.config.tsm.tanzu.vmware.com", parent.Name, "svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.SvcGroupLinkInfo.Labels, nc.SvcGroupLinkInfo.Labels["configs.config.tsm.tanzu.vmware.com"])
+			if IsChildExists("configs.config.tsm.tanzu.vmware.com", parentHashedName, "svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("configs.config.tsm.tanzu.vmware.com", parentHashedName, "svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			cbfn(nc)
@@ -13286,7 +14125,17 @@ func (group *PolicypkgTsmV1) DeleteAccessControlPolicyByName(ctx context.Context
 		return err
 	}
 
-	for _, child := range GetChildren("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", hashedName, "acpconfigs.policypkg.tsm.tanzu.vmware.com") {
+	if blocker, err := blockingDeferredDescendant(ctx, group.client.DynamicClient, "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", result.GetLabels()); err != nil {
+		return err
+	} else if blocker != "" {
+		return fmt.Errorf("cannot be deleted as %s exists", blocker)
+	}
+
+	PolicyConfigsChildren, err := group.client.childNamesPolicypkgAccessControlPolicyPolicyConfigs(ctx, hashedName, result.GetLabels())
+	if err != nil {
+		return err
+	}
+	for _, child := range PolicyConfigsChildren {
 		err := group.client.Policypkg().DeleteACPConfigByName(ctx, child)
 		if err != nil && errors.IsNotFound(err) == false {
 			return err
@@ -13348,6 +14197,46 @@ func (group *PolicypkgTsmV1) DeleteAccessControlPolicyByName(ctx context.Context
 	RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parentName, "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", hashedName)
 
 	return nil
+}
+
+// serverChildrenPolicypkgAccessControlPolicyPolicyConfigs lists the PolicyConfigs children of a
+// PolicypkgAccessControlPolicy (whose labels are parentLabels) from the server, bypassing the cache. It
+// is the answer while the acpconfigs.policypkg.tsm.tanzu.vmware.com informer has not finished its initial list, when the
+// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
+// cannot tell whether children exist, and must not assume they do not.
+func (c *Clientset) serverChildrenPolicypkgAccessControlPolicyPolicyConfigs(ctx context.Context,
+	parentLabels map[string]string) ([]basepolicypkgtsmtanzuvmwarecomv1.ACPConfig, error) {
+	opts, err := childListOptions(parentLabels, "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+	}
+	opts.Limit = 0
+	list, err := c.baseClient.PolicypkgTsmV1().ACPConfigs().List(ctx, opts)
+	if err != nil {
+		return nil, fmt.Errorf("%w: listing acpconfigs.policypkg.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	}
+	return list.Items, nil
+}
+
+// childNamesPolicypkgAccessControlPolicyPolicyConfigs returns the hashed names of the PolicyConfigs children
+// of the PolicypkgAccessControlPolicy named hashedName (whose labels are parentLabels). Once the acpconfigs.policypkg.tsm.tanzu.vmware.com
+// informer has synced they come from the parent/child cache; until then the cache may be missing
+// children, so the server is asked instead.
+func (c *Clientset) childNamesPolicypkgAccessControlPolicyPolicyConfigs(ctx context.Context,
+	hashedName string, parentLabels map[string]string) ([]string, error) {
+	if !cacheCold("acpconfigs.policypkg.tsm.tanzu.vmware.com") {
+		return GetChildren("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", hashedName, "acpconfigs.policypkg.tsm.tanzu.vmware.com"), nil
+	}
+	logger.Debugf("[childNames] acpconfigs.policypkg.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
+	items, err := c.serverChildrenPolicypkgAccessControlPolicyPolicyConfigs(ctx, parentLabels)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(items))
+	for i := range items {
+		names = append(names, items[i].GetName())
+	}
+	return names, nil
 }
 
 // CreateAccessControlPolicyByName creates object in the database without hashing the name.
@@ -13533,7 +14422,9 @@ func (group *PolicypkgTsmV1) UpdateAccessControlPolicyByName(ctx context.Context
 func (group *PolicypkgTsmV1) ListAccessControlPolicies(ctx context.Context,
 	opts metav1.ListOptions) (result []*PolicypkgAccessControlPolicy, err error) {
 	key := "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com"
-	if s, ok := subscriptionMap.Load(key); ok {
+	// Served from the cache only once it has synced; before that it would be empty or partial,
+	// so the server answers (honouring opts). The cache is not consulted for opts either way.
+	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
 		items := s.(subscription).informer.GetStore().List()
 		result = make([]*PolicypkgAccessControlPolicy, len(items))
 		for k, v := range items {
@@ -13595,9 +14486,15 @@ func (obj *PolicypkgAccessControlPolicy) GetParent(ctx context.Context) (result 
 type PolicypkgAccessControlPolicyPolicyConfigs struct {
 	client        *Clientset
 	PolicyConfigs []basepolicypkgtsmtanzuvmwarecomv1.Child
+	// err is set when the children could not be listed reliably (see ErrCacheNotSynced);
+	// Next returns it.
+	err error
 }
 
 func (n *PolicypkgAccessControlPolicyPolicyConfigs) Next(ctx context.Context) (*PolicypkgACPConfig, error) {
+	if n.err != nil {
+		return nil, n.err
+	}
 	for index, child := range n.PolicyConfigs {
 		logger.Debugf("[PolicypkgAccessControlPolicyPolicyConfigs Next] Get next PolicyConfigs with name %s", child.Name)
 		obj, err := n.client.Policypkg().GetACPConfigByName(ctx, child.Name)
@@ -13617,11 +14514,18 @@ func (n *PolicypkgAccessControlPolicyPolicyConfigs) Next(ctx context.Context) (*
 	return nil, nil
 }
 
-// GetAllPolicyConfigsIter returns an iterator for all children of given type
+// GetAllPolicyConfigsIter returns an iterator for all children of given type. While the
+// acpconfigs.policypkg.tsm.tanzu.vmware.com cache has not synced the children are listed from the server; if that fails the
+// iterator's Next returns an error wrapping ErrCacheNotSynced.
 func (obj *PolicypkgAccessControlPolicy) GetAllPolicyConfigsIter(ctx context.Context) (
 	result PolicypkgAccessControlPolicyPolicyConfigs) {
 	result.client = obj.client
-	for _, v := range GetChildren("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", obj.Name, "acpconfigs.policypkg.tsm.tanzu.vmware.com") {
+	names, err := obj.client.childNamesPolicypkgAccessControlPolicyPolicyConfigs(ctx, obj.Name, obj.GetLabels())
+	if err != nil {
+		result.err = err
+		return
+	}
+	for _, v := range names {
 		result.PolicyConfigs = append(result.PolicyConfigs, basepolicypkgtsmtanzuvmwarecomv1.Child{
 			Group: "policypkg.tsm.tanzu.vmware.com",
 			Kind:  "ACPConfig",
@@ -13631,9 +14535,24 @@ func (obj *PolicypkgAccessControlPolicy) GetAllPolicyConfigsIter(ctx context.Con
 	return
 }
 
-// GetAllPolicyConfigs returns all children of a given type
+// GetAllPolicyConfigs returns all children of a given type. While the acpconfigs.policypkg.tsm.tanzu.vmware.com cache
+// has not synced the children are read from the server, and a failure to do so is an error
+// wrapping ErrCacheNotSynced rather than an empty result.
 func (obj *PolicypkgAccessControlPolicy) GetAllPolicyConfigs(ctx context.Context) (
 	result []*PolicypkgACPConfig, err error) {
+	if cacheCold("acpconfigs.policypkg.tsm.tanzu.vmware.com") {
+		items, err := obj.client.serverChildrenPolicypkgAccessControlPolicyPolicyConfigs(ctx, obj.GetLabels())
+		if err != nil {
+			return nil, err
+		}
+		for i := range items {
+			result = append(result, &PolicypkgACPConfig{
+				client:    obj.client,
+				ACPConfig: &items[i],
+			})
+		}
+		return result, nil
+	}
 	for _, v := range GetChildren("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", obj.Name, "acpconfigs.policypkg.tsm.tanzu.vmware.com") {
 		logger.Debugf("[PolicypkgAccessControlPolicy GetAllPolicyConfigs] Get next PolicyConfigs with name %s", v)
 		l, err := obj.client.Policypkg().GetACPConfigByName(ctx, v)
@@ -13656,13 +14575,19 @@ func (obj *PolicypkgAccessControlPolicy) GetPolicyConfigs(ctx context.Context,
 	parentLabels["accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com"] = obj.DisplayName()
 	childHashName := helper.GetHashedName("acpconfigs.policypkg.tsm.tanzu.vmware.com", parentLabels, displayName)
 	logger.Debugf("[GetPolicyConfigs] in PolicypkgAccessControlPolicy with name %s, displayName %s, parentLabels %#v", childHashName, displayName, parentLabels)
-	if IsChildExists("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", obj.Name, "acpconfigs.policypkg.tsm.tanzu.vmware.com", childHashName) == false {
+	// Until the child type's cache has synced it may be missing children, so its answer is not
+	// authoritative: the server decides.
+	cold := cacheCold("acpconfigs.policypkg.tsm.tanzu.vmware.com")
+	if !cold && IsChildExists("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", obj.Name, "acpconfigs.policypkg.tsm.tanzu.vmware.com", childHashName) == false {
 		logger.Debugf("[GetPolicyConfigs] ChildNotFound PolicyConfigs with name %s, displayName %s ", childHashName, displayName)
 		return nil, NewChildNotFound(obj.DisplayName(), "Policypkg.AccessControlPolicy", "PolicyConfigs", displayName)
 	}
 
 	logger.Debugf("[GetPolicyConfigs] invoke GetACPConfigByName name %s, displayName %s", childHashName, displayName)
 	result, err = obj.client.Policypkg().GetACPConfigByName(ctx, childHashName)
+	if cold && errors.IsNotFound(err) {
+		return nil, NewChildNotFound(obj.DisplayName(), "Policypkg.AccessControlPolicy", "PolicyConfigs", displayName)
+	}
 	return
 }
 
@@ -13707,11 +14632,15 @@ func (obj *PolicypkgAccessControlPolicy) DeletePolicyConfigs(ctx context.Context
 	}
 	parentLabels["accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com"] = obj.DisplayName()
 	childHashName := helper.GetHashedName("acpconfigs.policypkg.tsm.tanzu.vmware.com", parentLabels, displayName)
-	if IsChildExists("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", obj.Name, "acpconfigs.policypkg.tsm.tanzu.vmware.com", childHashName) == false {
+	cold := cacheCold("acpconfigs.policypkg.tsm.tanzu.vmware.com")
+	if !cold && IsChildExists("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", obj.Name, "acpconfigs.policypkg.tsm.tanzu.vmware.com", childHashName) == false {
 		return NewChildNotFound(obj.DisplayName(), "Policypkg.AccessControlPolicy", "PolicyConfigs", displayName)
 	}
 
 	err = obj.client.Policypkg().DeleteACPConfigByName(ctx, childHashName)
+	if cold && errors.IsNotFound(err) {
+		return NewChildNotFound(obj.DisplayName(), "Policypkg.AccessControlPolicy", "PolicyConfigs", displayName)
+	}
 	if err != nil {
 		return err
 	}
@@ -13734,11 +14663,40 @@ func (c *accesscontrolpolicyPolicypkgTsmV1Chainer) Subscribe() {
 	if _, ok := subscriptionMap.Load(key); !ok {
 		informer := informerpolicypkgtsmtanzuvmwarecomv1.NewAccessControlPolicyInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
+}
+
+// HasSynced reports whether this type's informer has listed every existing object and the
+// client has recorded each in its parent/child cache, so lookups of this type and of the
+// children of other types served from the cache are complete. It is false while the initial list
+// is pending and while the type is not subscribed; once true it stays true. Pass the method
+// value to Clientset.WaitForCacheSync, and gate anything that treats a missing object as deleted
+// on it.
+func (c *accesscontrolpolicyPolicypkgTsmV1Chainer) HasSynced() bool {
+	s, ok := subscriptionMap.Load("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com")
+	return ok && s.(subscription).hasSynced()
+}
+
+// link registers the client's own handler for the type: it keeps the parent/child cache in step
+// with the informer, and its registration is what HasSynced reports. It is called once, when the
+// informer is created.
+func (c *accesscontrolpolicyPolicypkgTsmV1Chainer) link(key string, informer cache.SharedIndexInformer) {
+	var (
+		reg cache.ResourceEventHandlerRegistration
+		err error
+	)
+
+	reg, err = c.RegisterAddCallback(c.addCallback)
+	if err == nil {
+		_, err = c.RegisterDeleteCallback(c.deleteCallback)
+	}
+
+	if err != nil {
+		logger.Errorf("[link] registering the cache handler for accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com failed: %v", err)
+		return
+	}
+	setSyncRegistration(key, reg)
 }
 
 func (c *accesscontrolpolicyPolicypkgTsmV1Chainer) Unsubscribe() {
@@ -13793,10 +14751,7 @@ func (c *accesscontrolpolicyPolicypkgTsmV1Chainer) RegisterEventHandler(addCB fu
 		fmt.Println("Informer doesn't exists for PolicypkgAccessControlPolicy, so creating a new one")
 		informer = informerpolicypkgtsmtanzuvmwarecomv1.NewAccessControlPolicyInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -13810,24 +14765,24 @@ func (c *accesscontrolpolicyPolicypkgTsmV1Chainer) RegisterEventHandler(addCB fu
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterEventHandler AddFunc] Parent not found for accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist in the server", nc.AccessControlPolicy.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterEventHandler AddFunc] Fetching parent for accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.AccessControlPolicy.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
+
 			if parent == nil {
-				hashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["gnses.gns.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Gns().ForceReadGnsByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+				panic(fmt.Sprintf("[RegisterEventHandler AddFunc] Parent not found for accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.AccessControlPolicy.Name))
 			}
+
 			if !IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", nc.Name) {
 				AddChild("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", nc.Name)
 			}
@@ -13855,33 +14810,9 @@ func (c *accesscontrolpolicyPolicypkgTsmV1Chainer) RegisterEventHandler(addCB fu
 			}
 			logger.Debugf("[RegisterEventHandler DeleteFunc] Got Delete event for accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com name %s", nc.AccessControlPolicy.Name)
 
-			var parent *GnsGns
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["gnses.gns.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Gns().ForceReadGnsByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-
-			if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.AccessControlPolicy.Labels, nc.AccessControlPolicy.Labels["gnses.gns.tsm.tanzu.vmware.com"])
+			if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parentHashedName, "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parentHashedName, "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			deleteCB(nc)
@@ -13907,10 +14838,7 @@ func (c *accesscontrolpolicyPolicypkgTsmV1Chainer) RegisterAddCallback(cbfn func
 		fmt.Println("Informer doesn't exists for PolicypkgAccessControlPolicy, so creating a new one")
 		informer = informerpolicypkgtsmtanzuvmwarecomv1.NewAccessControlPolicyInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -13925,24 +14853,22 @@ func (c *accesscontrolpolicyPolicypkgTsmV1Chainer) RegisterAddCallback(cbfn func
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterAddCallback] Parent not found for accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist", nc.AccessControlPolicy.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterAddCallback] Fetching parent for accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.AccessControlPolicy.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["gnses.gns.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Gns().ForceReadGnsByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
 
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+			if parent == nil {
+				panic(fmt.Sprintf("[RegisterAddCallback] Parent not found for accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.AccessControlPolicy.Name))
 			}
 
 			if !IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", nc.Name) {
@@ -13973,10 +14899,7 @@ func (c *accesscontrolpolicyPolicypkgTsmV1Chainer) RegisterUpdateCallback(cbfn f
 		fmt.Println("Informer doesn't exists for PolicypkgAccessControlPolicy, so creating a new one")
 		informer = informerpolicypkgtsmtanzuvmwarecomv1.NewAccessControlPolicyInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -14014,10 +14937,7 @@ func (c *accesscontrolpolicyPolicypkgTsmV1Chainer) RegisterDeleteCallback(cbfn f
 		fmt.Println("Informer doesn't exists for PolicypkgAccessControlPolicy, so creating a new one")
 		informer = informerpolicypkgtsmtanzuvmwarecomv1.NewAccessControlPolicyInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -14028,34 +14948,9 @@ func (c *accesscontrolpolicyPolicypkgTsmV1Chainer) RegisterDeleteCallback(cbfn f
 			}
 			logger.Debugf("[RegisterDeleteCallback] Got Delete event for accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com name %s", nc.AccessControlPolicy.Name)
 
-			var parent *GnsGns
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-
-			if parent == nil {
-				hashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["gnses.gns.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Gns().ForceReadGnsByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-			if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parent.Name, "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("gnses.gns.tsm.tanzu.vmware.com", nc.AccessControlPolicy.Labels, nc.AccessControlPolicy.Labels["gnses.gns.tsm.tanzu.vmware.com"])
+			if IsChildExists("gnses.gns.tsm.tanzu.vmware.com", parentHashedName, "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("gnses.gns.tsm.tanzu.vmware.com", parentHashedName, "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			cbfn(nc)
@@ -14278,6 +15173,12 @@ func (group *PolicypkgTsmV1) DeleteACPConfigByName(ctx context.Context, hashedNa
 
 	if result == nil {
 		return err
+	}
+
+	if blocker, err := blockingDeferredDescendant(ctx, group.client.DynamicClient, "acpconfigs.policypkg.tsm.tanzu.vmware.com", result.GetLabels()); err != nil {
+		return err
+	} else if blocker != "" {
+		return fmt.Errorf("cannot be deleted as %s exists", blocker)
 	}
 
 	retryCount = 0
@@ -14722,7 +15623,9 @@ func (group *PolicypkgTsmV1) UpdateACPConfigByName(ctx context.Context,
 func (group *PolicypkgTsmV1) ListACPConfigs(ctx context.Context,
 	opts metav1.ListOptions) (result []*PolicypkgACPConfig, err error) {
 	key := "acpconfigs.policypkg.tsm.tanzu.vmware.com"
-	if s, ok := subscriptionMap.Load(key); ok {
+	// Served from the cache only once it has synced; before that it would be empty or partial,
+	// so the server answers (honouring opts). The cache is not consulted for opts either way.
+	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
 		items := s.(subscription).informer.GetStore().List()
 		result = make([]*PolicypkgACPConfig, len(items))
 		for k, v := range items {
@@ -14953,11 +15856,40 @@ func (c *acpconfigPolicypkgTsmV1Chainer) Subscribe() {
 	if _, ok := subscriptionMap.Load(key); !ok {
 		informer := informerpolicypkgtsmtanzuvmwarecomv1.NewACPConfigInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
+}
+
+// HasSynced reports whether this type's informer has listed every existing object and the
+// client has recorded each in its parent/child cache, so lookups of this type and of the
+// children of other types served from the cache are complete. It is false while the initial list
+// is pending and while the type is not subscribed; once true it stays true. Pass the method
+// value to Clientset.WaitForCacheSync, and gate anything that treats a missing object as deleted
+// on it.
+func (c *acpconfigPolicypkgTsmV1Chainer) HasSynced() bool {
+	s, ok := subscriptionMap.Load("acpconfigs.policypkg.tsm.tanzu.vmware.com")
+	return ok && s.(subscription).hasSynced()
+}
+
+// link registers the client's own handler for the type: it keeps the parent/child cache in step
+// with the informer, and its registration is what HasSynced reports. It is called once, when the
+// informer is created.
+func (c *acpconfigPolicypkgTsmV1Chainer) link(key string, informer cache.SharedIndexInformer) {
+	var (
+		reg cache.ResourceEventHandlerRegistration
+		err error
+	)
+
+	reg, err = c.RegisterAddCallback(c.addCallback)
+	if err == nil {
+		_, err = c.RegisterDeleteCallback(c.deleteCallback)
+	}
+
+	if err != nil {
+		logger.Errorf("[link] registering the cache handler for acpconfigs.policypkg.tsm.tanzu.vmware.com failed: %v", err)
+		return
+	}
+	setSyncRegistration(key, reg)
 }
 
 func (c *acpconfigPolicypkgTsmV1Chainer) Unsubscribe() {
@@ -15012,10 +15944,7 @@ func (c *acpconfigPolicypkgTsmV1Chainer) RegisterEventHandler(addCB func(obj *Po
 		fmt.Println("Informer doesn't exists for PolicypkgACPConfig, so creating a new one")
 		informer = informerpolicypkgtsmtanzuvmwarecomv1.NewACPConfigInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -15029,24 +15958,24 @@ func (c *acpconfigPolicypkgTsmV1Chainer) RegisterEventHandler(addCB func(obj *Po
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterEventHandler AddFunc] Parent not found for acpconfigs.policypkg.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist in the server", nc.ACPConfig.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterEventHandler AddFunc] Fetching parent for acpconfigs.policypkg.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.ACPConfig.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
+
 			if parent == nil {
-				hashedName := helper.GetHashedName("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Policypkg().ForceReadAccessControlPolicyByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+				panic(fmt.Sprintf("[RegisterEventHandler AddFunc] Parent not found for acpconfigs.policypkg.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.ACPConfig.Name))
 			}
+
 			if !IsChildExists("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", parent.Name, "acpconfigs.policypkg.tsm.tanzu.vmware.com", nc.Name) {
 				AddChild("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", parent.Name, "acpconfigs.policypkg.tsm.tanzu.vmware.com", nc.Name)
 			}
@@ -15074,33 +16003,9 @@ func (c *acpconfigPolicypkgTsmV1Chainer) RegisterEventHandler(addCB func(obj *Po
 			}
 			logger.Debugf("[RegisterEventHandler DeleteFunc] Got Delete event for acpconfigs.policypkg.tsm.tanzu.vmware.com name %s", nc.ACPConfig.Name)
 
-			var parent *PolicypkgAccessControlPolicy
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Policypkg().ForceReadAccessControlPolicyByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-
-			if IsChildExists("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", parent.Name, "acpconfigs.policypkg.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", parent.Name, "acpconfigs.policypkg.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", nc.ACPConfig.Labels, nc.ACPConfig.Labels["accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com"])
+			if IsChildExists("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", parentHashedName, "acpconfigs.policypkg.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", parentHashedName, "acpconfigs.policypkg.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			deleteCB(nc)
@@ -15126,10 +16031,7 @@ func (c *acpconfigPolicypkgTsmV1Chainer) RegisterAddCallback(cbfn func(obj *Poli
 		fmt.Println("Informer doesn't exists for PolicypkgACPConfig, so creating a new one")
 		informer = informerpolicypkgtsmtanzuvmwarecomv1.NewACPConfigInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -15144,24 +16046,22 @@ func (c *acpconfigPolicypkgTsmV1Chainer) RegisterAddCallback(cbfn func(obj *Poli
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterAddCallback] Parent not found for acpconfigs.policypkg.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist", nc.ACPConfig.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterAddCallback] Fetching parent for acpconfigs.policypkg.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.ACPConfig.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Policypkg().ForceReadAccessControlPolicyByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
 
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+			if parent == nil {
+				panic(fmt.Sprintf("[RegisterAddCallback] Parent not found for acpconfigs.policypkg.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.ACPConfig.Name))
 			}
 
 			if !IsChildExists("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", parent.Name, "acpconfigs.policypkg.tsm.tanzu.vmware.com", nc.Name) {
@@ -15192,10 +16092,7 @@ func (c *acpconfigPolicypkgTsmV1Chainer) RegisterUpdateCallback(cbfn func(oldObj
 		fmt.Println("Informer doesn't exists for PolicypkgACPConfig, so creating a new one")
 		informer = informerpolicypkgtsmtanzuvmwarecomv1.NewACPConfigInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -15233,10 +16130,7 @@ func (c *acpconfigPolicypkgTsmV1Chainer) RegisterDeleteCallback(cbfn func(obj *P
 		fmt.Println("Informer doesn't exists for PolicypkgACPConfig, so creating a new one")
 		informer = informerpolicypkgtsmtanzuvmwarecomv1.NewACPConfigInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -15247,34 +16141,9 @@ func (c *acpconfigPolicypkgTsmV1Chainer) RegisterDeleteCallback(cbfn func(obj *P
 			}
 			logger.Debugf("[RegisterDeleteCallback] Got Delete event for acpconfigs.policypkg.tsm.tanzu.vmware.com name %s", nc.ACPConfig.Name)
 
-			var parent *PolicypkgAccessControlPolicy
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-
-			if parent == nil {
-				hashedName := helper.GetHashedName("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Policypkg().ForceReadAccessControlPolicyByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-			if IsChildExists("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", parent.Name, "acpconfigs.policypkg.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", parent.Name, "acpconfigs.policypkg.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", nc.ACPConfig.Labels, nc.ACPConfig.Labels["accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com"])
+			if IsChildExists("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", parentHashedName, "acpconfigs.policypkg.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", parentHashedName, "acpconfigs.policypkg.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			cbfn(nc)
@@ -15485,6 +16354,12 @@ func (group *PolicypkgTsmV1) DeleteVMpolicyByName(ctx context.Context, hashedNam
 
 	if result == nil {
 		return err
+	}
+
+	if blocker, err := blockingDeferredDescendant(ctx, group.client.DynamicClient, "vmpolicies.policypkg.tsm.tanzu.vmware.com", result.GetLabels()); err != nil {
+		return err
+	} else if blocker != "" {
+		return fmt.Errorf("cannot be deleted as %s exists", blocker)
 	}
 
 	retryCount = 0
@@ -15724,7 +16599,9 @@ func (group *PolicypkgTsmV1) UpdateVMpolicyByName(ctx context.Context,
 func (group *PolicypkgTsmV1) ListVMpolicies(ctx context.Context,
 	opts metav1.ListOptions) (result []*PolicypkgVMpolicy, err error) {
 	key := "vmpolicies.policypkg.tsm.tanzu.vmware.com"
-	if s, ok := subscriptionMap.Load(key); ok {
+	// Served from the cache only once it has synced; before that it would be empty or partial,
+	// so the server answers (honouring opts). The cache is not consulted for opts either way.
+	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
 		items := s.(subscription).informer.GetStore().List()
 		result = make([]*PolicypkgVMpolicy, len(items))
 		for k, v := range items {
@@ -15794,11 +16671,40 @@ func (c *vmpolicyPolicypkgTsmV1Chainer) Subscribe() {
 	if _, ok := subscriptionMap.Load(key); !ok {
 		informer := informerpolicypkgtsmtanzuvmwarecomv1.NewVMpolicyInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
+}
+
+// HasSynced reports whether this type's informer has listed every existing object and the
+// client has recorded each in its parent/child cache, so lookups of this type and of the
+// children of other types served from the cache are complete. It is false while the initial list
+// is pending and while the type is not subscribed; once true it stays true. Pass the method
+// value to Clientset.WaitForCacheSync, and gate anything that treats a missing object as deleted
+// on it.
+func (c *vmpolicyPolicypkgTsmV1Chainer) HasSynced() bool {
+	s, ok := subscriptionMap.Load("vmpolicies.policypkg.tsm.tanzu.vmware.com")
+	return ok && s.(subscription).hasSynced()
+}
+
+// link registers the client's own handler for the type: it keeps the parent/child cache in step
+// with the informer, and its registration is what HasSynced reports. It is called once, when the
+// informer is created.
+func (c *vmpolicyPolicypkgTsmV1Chainer) link(key string, informer cache.SharedIndexInformer) {
+	var (
+		reg cache.ResourceEventHandlerRegistration
+		err error
+	)
+
+	reg, err = c.RegisterAddCallback(c.addCallback)
+	if err == nil {
+		_, err = c.RegisterDeleteCallback(c.deleteCallback)
+	}
+
+	if err != nil {
+		logger.Errorf("[link] registering the cache handler for vmpolicies.policypkg.tsm.tanzu.vmware.com failed: %v", err)
+		return
+	}
+	setSyncRegistration(key, reg)
 }
 
 func (c *vmpolicyPolicypkgTsmV1Chainer) Unsubscribe() {
@@ -15853,10 +16759,7 @@ func (c *vmpolicyPolicypkgTsmV1Chainer) RegisterEventHandler(addCB func(obj *Pol
 		fmt.Println("Informer doesn't exists for PolicypkgVMpolicy, so creating a new one")
 		informer = informerpolicypkgtsmtanzuvmwarecomv1.NewVMpolicyInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -15870,24 +16773,24 @@ func (c *vmpolicyPolicypkgTsmV1Chainer) RegisterEventHandler(addCB func(obj *Pol
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterEventHandler AddFunc] Parent not found for vmpolicies.policypkg.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist in the server", nc.VMpolicy.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterEventHandler AddFunc] Fetching parent for vmpolicies.policypkg.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.VMpolicy.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
+
 			if parent == nil {
-				hashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["configs.config.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Config().ForceReadConfigByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+				panic(fmt.Sprintf("[RegisterEventHandler AddFunc] Parent not found for vmpolicies.policypkg.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.VMpolicy.Name))
 			}
+
 			if !IsChildExists("configs.config.tsm.tanzu.vmware.com", parent.Name, "vmpolicies.policypkg.tsm.tanzu.vmware.com", nc.Name) {
 				AddChild("configs.config.tsm.tanzu.vmware.com", parent.Name, "vmpolicies.policypkg.tsm.tanzu.vmware.com", nc.Name)
 			}
@@ -15915,33 +16818,9 @@ func (c *vmpolicyPolicypkgTsmV1Chainer) RegisterEventHandler(addCB func(obj *Pol
 			}
 			logger.Debugf("[RegisterEventHandler DeleteFunc] Got Delete event for vmpolicies.policypkg.tsm.tanzu.vmware.com name %s", nc.VMpolicy.Name)
 
-			var parent *ConfigConfig
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["configs.config.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Config().ForceReadConfigByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-
-			if IsChildExists("configs.config.tsm.tanzu.vmware.com", parent.Name, "vmpolicies.policypkg.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("configs.config.tsm.tanzu.vmware.com", parent.Name, "vmpolicies.policypkg.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.VMpolicy.Labels, nc.VMpolicy.Labels["configs.config.tsm.tanzu.vmware.com"])
+			if IsChildExists("configs.config.tsm.tanzu.vmware.com", parentHashedName, "vmpolicies.policypkg.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("configs.config.tsm.tanzu.vmware.com", parentHashedName, "vmpolicies.policypkg.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			deleteCB(nc)
@@ -15967,10 +16846,7 @@ func (c *vmpolicyPolicypkgTsmV1Chainer) RegisterAddCallback(cbfn func(obj *Polic
 		fmt.Println("Informer doesn't exists for PolicypkgVMpolicy, so creating a new one")
 		informer = informerpolicypkgtsmtanzuvmwarecomv1.NewVMpolicyInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -15985,24 +16861,22 @@ func (c *vmpolicyPolicypkgTsmV1Chainer) RegisterAddCallback(cbfn func(obj *Polic
 			for i := 0; i < 600; i++ {
 				// Check if parent exists
 				p, err := nc.GetParent(context.TODO())
-				if err != nil || p == nil {
+				if errors.IsNotFound(err) {
+					logger.Debugf("[RegisterAddCallback] Parent not found for vmpolicies.policypkg.tsm.tanzu.vmware.com name %s. Dropping the event as parent doesn't exist", nc.VMpolicy.Name)
+					return
+				} else if err != nil || p == nil {
+					if (i % 2) == 0 {
+						logger.Debugf("[RegisterAddCallback] Fetching parent for vmpolicies.policypkg.tsm.tanzu.vmware.com name %s failed with error %v. Retry count %d...", nc.VMpolicy.Name, err, i)
+					}
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
 				parent = p
 				break
 			}
-			if parent == nil {
-				hashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["configs.config.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Config().ForceReadConfigByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
 
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
+			if parent == nil {
+				panic(fmt.Sprintf("[RegisterAddCallback] Parent not found for vmpolicies.policypkg.tsm.tanzu.vmware.com name %s (event loop is stalled) ", nc.VMpolicy.Name))
 			}
 
 			if !IsChildExists("configs.config.tsm.tanzu.vmware.com", parent.Name, "vmpolicies.policypkg.tsm.tanzu.vmware.com", nc.Name) {
@@ -16033,10 +16907,7 @@ func (c *vmpolicyPolicypkgTsmV1Chainer) RegisterUpdateCallback(cbfn func(oldObj,
 		fmt.Println("Informer doesn't exists for PolicypkgVMpolicy, so creating a new one")
 		informer = informerpolicypkgtsmtanzuvmwarecomv1.NewVMpolicyInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -16074,10 +16945,7 @@ func (c *vmpolicyPolicypkgTsmV1Chainer) RegisterDeleteCallback(cbfn func(obj *Po
 		fmt.Println("Informer doesn't exists for PolicypkgVMpolicy, so creating a new one")
 		informer = informerpolicypkgtsmtanzuvmwarecomv1.NewVMpolicyInformer(c.client.baseClient, informerResyncPeriod*time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-
+		c.link(key, informer)
 	}
 
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -16088,34 +16956,9 @@ func (c *vmpolicyPolicypkgTsmV1Chainer) RegisterDeleteCallback(cbfn func(obj *Po
 			}
 			logger.Debugf("[RegisterDeleteCallback] Got Delete event for vmpolicies.policypkg.tsm.tanzu.vmware.com name %s", nc.VMpolicy.Name)
 
-			var parent *ConfigConfig
-			for i := 0; i < 600; i++ {
-				// Check if parent exists
-				p, err := nc.GetParent(context.TODO())
-				if errors.IsNotFound(err) {
-					break
-				} else if err != nil || p == nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				parent = p
-				break
-			}
-
-			if parent == nil {
-				hashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.Labels, nc.Labels["configs.config.tsm.tanzu.vmware.com"])
-				parent, err = c.client.Config().ForceReadConfigByName(context.TODO(), hashedName)
-				if err != nil {
-					if errors.IsNotFound(err) {
-						return
-					}
-
-					panic("error occurred while fetching parent " + err.Error())
-				}
-				panic(fmt.Sprintf("parent found (event loop is stalled) " + nc.DisplayName()))
-			}
-			if IsChildExists("configs.config.tsm.tanzu.vmware.com", parent.Name, "vmpolicies.policypkg.tsm.tanzu.vmware.com", nc.Name) {
-				RemoveChild("configs.config.tsm.tanzu.vmware.com", parent.Name, "vmpolicies.policypkg.tsm.tanzu.vmware.com", nc.Name)
+			parentHashedName := helper.GetHashedName("configs.config.tsm.tanzu.vmware.com", nc.VMpolicy.Labels, nc.VMpolicy.Labels["configs.config.tsm.tanzu.vmware.com"])
+			if IsChildExists("configs.config.tsm.tanzu.vmware.com", parentHashedName, "vmpolicies.policypkg.tsm.tanzu.vmware.com", nc.Name) {
+				RemoveChild("configs.config.tsm.tanzu.vmware.com", parentHashedName, "vmpolicies.policypkg.tsm.tanzu.vmware.com", nc.Name)
 			}
 
 			cbfn(nc)
