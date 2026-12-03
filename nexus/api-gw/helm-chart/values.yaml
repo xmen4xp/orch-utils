@@ -10,9 +10,10 @@ nexusApiGw:
   serviceAccount:
     create: true
   gatewayMode: admin
-  # readinessProbe makes the pod Ready only once its routes are registered (see /readyz).
+  # readinessProbe makes the pod Ready only once its routes are registered (see /readyz), so
+  # clients never see 404s for APIs the gateway is about to serve. Set enabled: false to opt out.
   readinessProbe:
-    enabled: false
+    enabled: true
 
 nexusK8sProxy:
   replicaCount: 1
