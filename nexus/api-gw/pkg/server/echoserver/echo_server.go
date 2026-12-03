@@ -15,6 +15,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"nexus-api-gw/pkg/client"
@@ -462,6 +463,22 @@ func (s *EchoServer) RegisterDeclarativeRouter() {
 	}
 }
 
+// timedRecreate rebuilds the openapi spec and logs how long it took, and the running total, to
+// show how much of startup is spent re-deriving the spec after every CRD notification.
+func timedRecreate(reason string) {
+	start := time.Now()
+	api.Recreate()
+	d := time.Since(start)
+	total := time.Duration(recreateTotalNanos.Add(int64(d)))
+	n := recreateCount.Add(1)
+	log.Info().Msgf("openapi Recreate #%d for %s took %s (total %s)", n, reason, d.Round(time.Millisecond), total.Round(time.Millisecond))
+}
+
+var (
+	recreateCount      atomic.Int64
+	recreateTotalNanos atomic.Int64
+)
+
 func (s *EchoServer) NodeUpdateNotifications(stopCh chan struct{}) error {
 	for {
 		select {
@@ -486,7 +503,7 @@ func (s *EchoServer) NodeUpdateNotifications(stopCh chan struct{}) error {
 			s.updateNexusCRDStatus(nexusCRDURIs.CRDType, allRegisteredRoutes, allCollisions)
 
 			// Construct openapi spec.
-			api.Recreate()
+			timedRecreate(nexusCRDURIs.CRDType)
 
 		case crdType := <-model.CrdTypeChan:
 			log.Debug().Msg("CRD route notification received")

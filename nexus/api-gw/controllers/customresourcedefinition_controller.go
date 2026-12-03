@@ -7,6 +7,7 @@ package controllers
 
 import (
 	"context"
+	"time"
 
 	"nexus-api-gw/pkg/model"
 	"nexus-api-gw/pkg/readiness"
@@ -42,6 +43,7 @@ type CustomResourceDefinitionReconciler struct {
 
 func (r *CustomResourceDefinitionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	_ = ctrllog.FromContext(ctx)
+	start := time.Now()
 
 	var crd apiextensionsv1.CustomResourceDefinition
 	eventType := model.Upsert
@@ -68,6 +70,7 @@ func (r *CustomResourceDefinitionReconciler) Reconcile(ctx context.Context, req 
 	// api.Recreate()
 
 	r.Tracker.Reconciled(readiness.KindCRD, req.Name)
+	log.Info().Msgf("Reconciled CRD %s in %s", req.Name, time.Since(start).Round(time.Millisecond))
 	return ctrl.Result{}, nil
 }
 

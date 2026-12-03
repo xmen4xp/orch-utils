@@ -18,8 +18,19 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/open-edge-platform/infra-core/inventory/v2/pkg/logging"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 )
+
+var (
+	log = logging.GetLogger("nexus-api-gw-readiness")
+
+	// processStart is when this process started, to report how long readiness took.
+	processStart = time.Now()
+)
+
+// logBlockedEvery is how often, at most, the check logs what is still blocking readiness.
+const logBlockedEvery = 15 * time.Second
 
 // Kinds of the objects whose initial reconcile gates readiness.
 const (
@@ -78,15 +89,24 @@ type Source struct {
 // keeps passing: api-gw rebuilds its routes whenever a CRD changes, and a probe that flapped on
 // each rebuild would take every replica out of rotation at once.
 func Checker(t *Tracker, sources []Source, routes func() error) healthz.Checker {
-	var ready atomic.Bool
+	var (
+		ready      atomic.Bool
+		lastLogged atomic.Int64 // unix nanos of the last "blocked" log
+	)
 	return func(_ *http.Request) error {
 		if ready.Load() {
 			return nil
 		}
 		if err := check(t, sources, routes); err != nil {
+			now := time.Now()
+			if last := lastLogged.Load(); now.UnixNano()-last >= int64(logBlockedEvery) && lastLogged.CompareAndSwap(last, now.UnixNano()) {
+				log.Info().Msgf("not ready after %s: %v", now.Sub(processStart).Round(time.Second), err)
+			}
 			return err
 		}
-		ready.Store(true)
+		if ready.CompareAndSwap(false, true) {
+			log.Info().Msgf("ready %s after process start", time.Since(processStart).Round(time.Millisecond))
+		}
 		return nil
 	}
 }

@@ -10,6 +10,9 @@ nexusApiGw:
   serviceAccount:
     create: true
   gatewayMode: admin
+  # readinessProbe makes the pod Ready only once its routes are registered (see /readyz).
+  readinessProbe:
+    enabled: false
 
 nexusK8sProxy:
   replicaCount: 1
