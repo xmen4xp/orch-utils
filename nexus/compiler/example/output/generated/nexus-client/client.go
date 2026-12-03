@@ -418,7 +418,25 @@ func NewFakeClient() *Clientset {
 	client := &Clientset{}
 	scheme := runtime.NewScheme()
 	client.baseClient = fakeBaseClienset.NewSimpleClientset()
-	client.DynamicClient = fakeDynamicClientset.NewSimpleDynamicClient(scheme)
+	// The fake dynamic client panics on a list of a kind it was not told about, and Delete's
+	// pre-scan for deferred-delete descendants lists every descendant kind, so tell it all of them.
+	client.DynamicClient = fakeDynamicClientset.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+		gvrForCrdName("roots.root.tsm.tanzu.vmware.com"):                                       "RootList",
+		gvrForCrdName("configs.config.tsm.tanzu.vmware.com"):                                   "ConfigList",
+		gvrForCrdName("footypeabcs.config.tsm.tanzu.vmware.com"):                               "FooTypeABCList",
+		gvrForCrdName("domains.config.tsm.tanzu.vmware.com"):                                   "DomainList",
+		gvrForCrdName("foos.gns.tsm.tanzu.vmware.com"):                                         "FooList",
+		gvrForCrdName("gnses.gns.tsm.tanzu.vmware.com"):                                        "GnsList",
+		gvrForCrdName("barchilds.gns.tsm.tanzu.vmware.com"):                                    "BarChildList",
+		gvrForCrdName("ignorechilds.gns.tsm.tanzu.vmware.com"):                                 "IgnoreChildList",
+		gvrForCrdName("dnses.gns.tsm.tanzu.vmware.com"):                                        "DnsList",
+		gvrForCrdName("optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com"): "OptionalParentPathParamList",
+		gvrForCrdName("svcgroups.servicegroup.tsm.tanzu.vmware.com"):                           "SvcGroupList",
+		gvrForCrdName("svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com"):                   "SvcGroupLinkInfoList",
+		gvrForCrdName("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com"):                  "AccessControlPolicyList",
+		gvrForCrdName("acpconfigs.policypkg.tsm.tanzu.vmware.com"):                             "ACPConfigList",
+		gvrForCrdName("vmpolicies.policypkg.tsm.tanzu.vmware.com"):                             "VMpolicyList",
+	})
 	client.rootTsmV1 = newRootTsmV1(client)
 	client.configTsmV1 = newConfigTsmV1(client)
 	client.gnsTsmV1 = newGnsTsmV1(client)

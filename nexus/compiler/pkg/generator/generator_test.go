@@ -252,6 +252,13 @@ var _ = Describe("Template renderers tests", func() {
 			src = string(formatted)
 		})
 
+		It("should give the fake client's dynamic client a list kind for every node", func() {
+			fake := funcBody("func NewFakeClient() *Clientset {")
+			Expect(fake).To(ContainSubstring("NewSimpleDynamicClientWithCustomListKinds("))
+			Expect(strings.Count(fake, "gvrForCrdName(")).To(Equal(len(parentsMap)))
+			Expect(fake).To(MatchRegexp(`gvrForCrdName\("configs\.config\.tsm\.tanzu\.vmware\.com"\):\s+"ConfigList"`))
+		})
+
 		It("should expose HasSynced on the clientset and on every node's chainer", func() {
 			Expect(src).To(ContainSubstring("func (c *Clientset) HasSynced() bool {"))
 			Expect(src).To(ContainSubstring("func (c *Clientset) WaitForCacheSync(ctx context.Context, syncs ...func() bool) error {"))
