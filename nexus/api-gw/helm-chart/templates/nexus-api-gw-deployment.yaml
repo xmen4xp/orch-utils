@@ -54,6 +54,18 @@ spec:
             - name: http
               containerPort: {{ .Values.config.server.httpPort | default 80 }}
               protocol: TCP
+          {{- if and .Values.config.enableNexusRuntime .Values.nexusApiGw.readinessProbe.enabled }}
+          # Ready once the datamodels, CRDs and extension APIs that existed at startup have been
+          # reconciled and their routes are registered, so "Available" means the APIs are served.
+          # Takes seconds after the pod starts (about 9s with the full hdai datamodel).
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 3
+          {{- end }}
           volumeMounts:
             - name: config
               mountPath: /config/api-gw-config

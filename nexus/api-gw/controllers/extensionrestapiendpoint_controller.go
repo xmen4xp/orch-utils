@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"nexus-api-gw/pkg/model"
+	"nexus-api-gw/pkg/readiness"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -28,6 +29,8 @@ type ExtensionRestAPIEndpointReconciler struct {
 	Scheme  *runtime.Scheme
 	StopCh  chan struct{}
 	Dynamic dynamic.Interface
+	// Tracker records the ExtensionRestAPIEndpoints reconciled at least once, for the readyz check. May be nil.
+	Tracker *readiness.Tracker
 }
 
 //+kubebuilder:rbac:groups=nexus.com,resources=extensionrestapiendpoints,verbs=get;list;watch
@@ -47,6 +50,7 @@ func (r *ExtensionRestAPIEndpointReconciler) Reconcile(ctx context.Context, req 
 		eventType = model.Delete
 		log.Info().Msgf("ExtensionRestAPIEndpoint deleted: %s", req.Name)
 		model.ConstructExtensionRestAPIEndpoint(eventType, model.ExtensionRestAPIEndpointSpec{Name: req.Name})
+		r.Tracker.Reconciled(readiness.KindExtensionRestAPIEndpoint, req.Name)
 		return ctrl.Result{}, nil
 	}
 
@@ -55,11 +59,14 @@ func (r *ExtensionRestAPIEndpointReconciler) Reconcile(ctx context.Context, req 
 	spec, err := r.parseExtensionRestAPIEndpoint(obj)
 	if err != nil {
 		log.Error().Msgf("Failed to parse ExtensionRestAPIEndpoint %s: %v", req.Name, err)
+		// A CR that cannot be parsed will not be fixed by retrying; it must not hold api-gw unready.
+		r.Tracker.Reconciled(readiness.KindExtensionRestAPIEndpoint, req.Name)
 		return ctrl.Result{}, err
 	}
 
 	model.ConstructExtensionRestAPIEndpoint(eventType, spec)
 
+	r.Tracker.Reconciled(readiness.KindExtensionRestAPIEndpoint, req.Name)
 	return ctrl.Result{}, nil
 }
 

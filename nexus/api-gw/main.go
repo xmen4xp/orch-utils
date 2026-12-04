@@ -16,14 +16,19 @@ import (
 	"nexus-api-gw/pkg/client"
 	"nexus-api-gw/pkg/common"
 	"nexus-api-gw/pkg/config"
+	"nexus-api-gw/pkg/model"
 	"nexus-api-gw/pkg/openapi/api"
+	"nexus-api-gw/pkg/readiness"
 	"nexus-api-gw/pkg/server/echoserver"
 
 	"github.com/open-edge-platform/infra-core/inventory/v2/pkg/logging"
 	"github.com/rs/zerolog"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -31,6 +36,7 @@ import (
 	"k8s.io/client-go/rest"
 	apiregistrationv1 "k8s.io/kube-aggregator/pkg/apis/apiregistration/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -168,12 +174,14 @@ func InitManager(ctx context.Context, metricsAddr, probeAddr string, enableLeade
 		// os.Exit(1)
 	}
 
-	if err := addHealthChecks(mgr); err != nil {
+	tracker := readiness.NewTracker()
+
+	if err := addHealthChecks(mgr, tracker); err != nil {
 		log.Fatal().Msgf("unable to set up health checks: %v", err)
 		// os.Exit(1)
 	}
 
-	if err := setupControllers(mgr, stopCh); err != nil {
+	if err := setupControllers(mgr, stopCh, tracker); err != nil {
 		log.Fatal().Msgf("unable to create controllers: %v", err)
 		// os.Exit(1)
 	}
@@ -203,21 +211,66 @@ func createManager(metricsAddr, probeAddr string, enableLeaderElection bool) (ct
 	})
 }
 
-func addHealthChecks(mgr ctrl.Manager) error {
+func addHealthChecks(mgr ctrl.Manager, tracker *readiness.Tracker) error {
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		return err
 	}
-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+	// Ready only once what existed at startup has been reconciled and its routes are registered,
+	// so a client that waits for the pod to be Ready never races route registration. With
+	// --leader-elect only the leader runs the controllers (and so builds the routes), so a
+	// non-leader replica stays unready, which is the truth: it would answer 404 for them.
+	if err := mgr.AddReadyzCheck("readyz", readiness.Checker(tracker, readinessSources(mgr.GetClient()), model.RoutesRegistered)); err != nil {
 		return err
 	}
 	return nil
 }
 
-func setupControllers(mgr ctrl.Manager, stopCh chan struct{}) error {
+// readinessSources lists the objects each controller must have reconciled before api-gw is ready.
+func readinessSources(c ctrlclient.Reader) []readiness.Source {
+	return []readiness.Source{
+		{Kind: readiness.KindCRD, List: func(ctx context.Context) ([]string, error) {
+			var list apiextensionsv1.CustomResourceDefinitionList
+			if err := c.List(ctx, &list); err != nil {
+				return nil, err
+			}
+			names := make([]string, 0, len(list.Items))
+			for i := range list.Items {
+				names = append(names, list.Items[i].Name)
+			}
+			return names, nil
+		}},
+		nexusSource(c, readiness.KindDatamodel),
+		nexusSource(c, readiness.KindExtensionRestAPI),
+		nexusSource(c, readiness.KindExtensionRestAPIEndpoint),
+	}
+}
+
+// nexusSource lists the nexus.com/v1 objects of kind. A kind whose CRD is not installed has
+// nothing to reconcile.
+func nexusSource(c ctrlclient.Reader, kind string) readiness.Source {
+	return readiness.Source{Kind: kind, List: func(ctx context.Context) ([]string, error) {
+		list := &unstructured.UnstructuredList{}
+		list.SetGroupVersionKind(schema.GroupVersionKind{Group: "nexus.com", Version: "v1", Kind: kind + "List"})
+		if err := c.List(ctx, list); err != nil {
+			if meta.IsNoMatchError(err) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		names := make([]string, 0, len(list.Items))
+		for i := range list.Items {
+			names = append(names, list.Items[i].GetName())
+		}
+		return names, nil
+	}}
+}
+
+func setupControllers(mgr ctrl.Manager, stopCh chan struct{}, tracker *readiness.Tracker) error {
 	if err := (&controllers.CustomResourceDefinitionReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-		StopCh: stopCh,
+		Client:  mgr.GetClient(),
+		Scheme:  mgr.GetScheme(),
+		StopCh:  stopCh,
+		Tracker: tracker,
 	}).SetupWithManager(mgr); err != nil {
 		return err
 	}
@@ -226,6 +279,7 @@ func setupControllers(mgr ctrl.Manager, stopCh chan struct{}) error {
 		Client:  mgr.GetClient(),
 		Scheme:  mgr.GetScheme(),
 		Dynamic: client.Client,
+		Tracker: tracker,
 	}).SetupWithManager(mgr); err != nil {
 		return err
 	}
@@ -235,6 +289,7 @@ func setupControllers(mgr ctrl.Manager, stopCh chan struct{}) error {
 		Scheme:  mgr.GetScheme(),
 		StopCh:  stopCh,
 		Dynamic: client.Client,
+		Tracker: tracker,
 	}).SetupWithManager(mgr); err != nil {
 		return err
 	}
@@ -244,6 +299,7 @@ func setupControllers(mgr ctrl.Manager, stopCh chan struct{}) error {
 		Scheme:  mgr.GetScheme(),
 		StopCh:  stopCh,
 		Dynamic: client.Client,
+		Tracker: tracker,
 	}).SetupWithManager(mgr); err != nil {
 		return err
 	}

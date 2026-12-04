@@ -7,8 +7,10 @@ package controllers
 
 import (
 	"context"
+	"time"
 
 	"nexus-api-gw/pkg/model"
+	"nexus-api-gw/pkg/readiness"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -22,6 +24,8 @@ type CustomResourceDefinitionReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
 	StopCh chan struct{}
+	// Tracker records the CRDs reconciled at least once, for the readyz check. May be nil.
+	Tracker *readiness.Tracker
 }
 
 //+kubebuilder:rbac:groups=apiextensions.k8s.io.api-gw.com,resources=customresourcedefinitions,
@@ -39,6 +43,7 @@ type CustomResourceDefinitionReconciler struct {
 
 func (r *CustomResourceDefinitionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	_ = ctrllog.FromContext(ctx)
+	start := time.Now()
 
 	var crd apiextensionsv1.CustomResourceDefinition
 	eventType := model.Upsert
@@ -64,6 +69,8 @@ func (r *CustomResourceDefinitionReconciler) Reconcile(ctx context.Context, req 
 	// Recreate openapi specification
 	// api.Recreate()
 
+	r.Tracker.Reconciled(readiness.KindCRD, req.Name)
+	log.Info().Msgf("Reconciled CRD %s in %s", req.Name, time.Since(start).Round(time.Millisecond))
 	return ctrl.Result{}, nil
 }
 

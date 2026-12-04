@@ -15,6 +15,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"nexus-api-gw/pkg/client"
@@ -462,6 +463,46 @@ func (s *EchoServer) RegisterDeclarativeRouter() {
 	}
 }
 
+// recreateDelay is how long a request to rebuild the openapi spec waits for others to join it.
+const recreateDelay = 250 * time.Millisecond
+
+// coalescer runs fn once for any number of trigger calls made within delay of the first: the
+// first trigger schedules a run delay later, and triggers after that run starts schedule another.
+// Rebuilding the whole openapi spec is expensive and every CRD notification asks for it, so
+// running it per notification during startup costs minutes.
+type coalescer struct {
+	delay   time.Duration
+	fn      func()
+	pending atomic.Bool
+}
+
+func (c *coalescer) trigger() {
+	if !c.pending.CompareAndSwap(false, true) {
+		return
+	}
+	time.AfterFunc(c.delay, func() {
+		c.pending.Store(false)
+		c.fn()
+	})
+}
+
+var (
+	recreateCount      atomic.Int64
+	recreateTotalNanos atomic.Int64
+
+	specRecreator = &coalescer{delay: recreateDelay, fn: timedRecreate}
+)
+
+// timedRecreate rebuilds the openapi spec and logs how long it took, and the running total.
+func timedRecreate() {
+	start := time.Now()
+	api.Recreate()
+	d := time.Since(start)
+	total := time.Duration(recreateTotalNanos.Add(int64(d)))
+	n := recreateCount.Add(1)
+	log.Info().Msgf("openapi Recreate #%d took %s (total %s)", n, d.Round(time.Millisecond), total.Round(time.Millisecond))
+}
+
 func (s *EchoServer) NodeUpdateNotifications(stopCh chan struct{}) error {
 	for {
 		select {
@@ -486,7 +527,7 @@ func (s *EchoServer) NodeUpdateNotifications(stopCh chan struct{}) error {
 			s.updateNexusCRDStatus(nexusCRDURIs.CRDType, allRegisteredRoutes, allCollisions)
 
 			// Construct openapi spec.
-			api.Recreate()
+			specRecreator.trigger()
 
 		case crdType := <-model.CrdTypeChan:
 			log.Debug().Msg("CRD route notification received")
