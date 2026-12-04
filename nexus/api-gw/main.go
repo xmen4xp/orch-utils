@@ -216,7 +216,9 @@ func addHealthChecks(mgr ctrl.Manager, tracker *readiness.Tracker) error {
 		return err
 	}
 	// Ready only once what existed at startup has been reconciled and its routes are registered,
-	// so a client that waits for the pod to be Ready never races route registration.
+	// so a client that waits for the pod to be Ready never races route registration. With
+	// --leader-elect only the leader runs the controllers (and so builds the routes), so a
+	// non-leader replica stays unready, which is the truth: it would answer 404 for them.
 	if err := mgr.AddReadyzCheck("readyz", readiness.Checker(tracker, readinessSources(mgr.GetClient()), model.RoutesRegistered)); err != nil {
 		return err
 	}

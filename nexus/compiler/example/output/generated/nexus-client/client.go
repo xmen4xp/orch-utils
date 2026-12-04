@@ -133,6 +133,21 @@ func cacheCold(crdName string) bool {
 	return ok && !s.(subscription).hasSynced()
 }
 
+// cacheStale is cacheCold, plus: when the caller is about to change data (destructive), a type that
+// is not subscribed at all also counts. An unsubscribed type's children cache only holds what this
+// process created itself, so a cascade or finalize that trusted it would silently skip children
+// and orphan them.
+func cacheStale(crdName string, destructive bool) bool {
+	s, ok := subscriptionMap.Load(crdName)
+	if !ok {
+		return destructive
+	}
+	return !s.(subscription).hasSynced()
+}
+
+// childListPageSize bounds each server list made in place of a cold or unsubscribed cache.
+const childListPageSize = 500
+
 // HasSynced reports whether every type this process has subscribed to has synced (see
 // <Node>Chainer.HasSynced). It is false when nothing is subscribed, so a caller that forgot to
 // subscribe is never told the cache is complete. The subscriptions are process-wide.
@@ -883,7 +898,7 @@ func (group *RootTsmV1) DeleteRootByName(ctx context.Context, hashedName string)
 		return fmt.Errorf("cannot be deleted as %s exists", blocker)
 	}
 
-	ConfigChildren, err := group.client.childNamesRootRootConfig(ctx, hashedName, result.GetLabels())
+	ConfigChildren, err := group.client.childNamesRootRootConfig(ctx, hashedName, result.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -934,21 +949,31 @@ func (group *RootTsmV1) DeleteRootByName(ctx context.Context, hashedName string)
 
 // serverChildrenRootRootConfig lists the Config children of a
 // RootRoot (whose labels are parentLabels) from the server, bypassing the cache. It
-// is the answer while the configs.config.tsm.tanzu.vmware.com informer has not finished its initial list, when the
-// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
-// cannot tell whether children exist, and must not assume they do not.
+// is the answer while the configs.config.tsm.tanzu.vmware.com informer has not finished its initial list (or, for
+// destructive callers, was never started), when the parent/child cache may be missing children. A
+// failed list wraps ErrCacheNotSynced: the caller cannot tell whether children exist, and must not
+// assume they do not.
 func (c *Clientset) serverChildrenRootRootConfig(ctx context.Context,
 	parentLabels map[string]string) ([]baseconfigtsmtanzuvmwarecomv1.Config, error) {
 	opts, err := childListOptions(parentLabels, "roots.root.tsm.tanzu.vmware.com")
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+		return nil, fmt.Errorf("listing configs.config.tsm.tanzu.vmware.com children from the server: %w", err)
 	}
-	opts.Limit = 0
-	list, err := c.baseClient.ConfigTsmV1().Configs().List(ctx, opts)
-	if err != nil {
-		return nil, fmt.Errorf("%w: listing configs.config.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	// Each page is a quorum read (no resourceVersion): a cached read could miss a child created a
+	// moment ago, which is the false "not found" this fallback exists to avoid.
+	opts.Limit = childListPageSize
+	var items []baseconfigtsmtanzuvmwarecomv1.Config
+	for {
+		list, err := c.baseClient.ConfigTsmV1().Configs().List(ctx, opts)
+		if err != nil {
+			return nil, fmt.Errorf("%w: listing configs.config.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+		}
+		items = append(items, list.Items...)
+		if list.Continue == "" {
+			return items, nil
+		}
+		opts.Continue = list.Continue
 	}
-	return list.Items, nil
 }
 
 // childNamesRootRootConfig returns the hashed names of the Config children
@@ -956,8 +981,8 @@ func (c *Clientset) serverChildrenRootRootConfig(ctx context.Context,
 // informer has synced they come from the parent/child cache; until then the cache may be missing
 // children, so the server is asked instead.
 func (c *Clientset) childNamesRootRootConfig(ctx context.Context,
-	hashedName string, parentLabels map[string]string) ([]string, error) {
-	if !cacheCold("configs.config.tsm.tanzu.vmware.com") {
+	hashedName string, parentLabels map[string]string, destructive bool) ([]string, error) {
+	if !cacheStale("configs.config.tsm.tanzu.vmware.com", destructive) {
 		return GetChildren("roots.root.tsm.tanzu.vmware.com", hashedName, "configs.config.tsm.tanzu.vmware.com"), nil
 	}
 	logger.Debugf("[childNames] configs.config.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
@@ -1150,18 +1175,35 @@ func (group *RootTsmV1) ListRoots(ctx context.Context,
 	opts metav1.ListOptions) (result []*RootRoot, err error) {
 	key := "roots.root.tsm.tanzu.vmware.com"
 	// Served from the cache only once it has synced; before that it would be empty or partial,
-	// so the server answers (honouring opts). The cache is not consulted for opts either way.
-	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
-		items := s.(subscription).informer.GetStore().List()
-		result = make([]*RootRoot, len(items))
-		for k, v := range items {
-			item, _ := v.(*baseroottsmtanzuvmwarecomv1.Root)
-			result[k] = &RootRoot{
-				client: group.client,
-				Root:   item,
+	// so the server answers. Either way the result is the same: the cache applies the label
+	// selector; field selectors and continue tokens, which it cannot answer, always go to the
+	// server; and a cold subscribed type drops Limit so it returns everything, as the cache does.
+	s, subscribed := subscriptionMap.Load(key)
+	cacheable := subscribed && opts.FieldSelector == "" && opts.Continue == ""
+	if cacheable && s.(subscription).hasSynced() {
+		selector := k8slabels.Everything()
+		if opts.LabelSelector != "" {
+			var parseErr error
+			if selector, parseErr = k8slabels.Parse(opts.LabelSelector); parseErr != nil {
+				return nil, parseErr
 			}
 		}
+		items := s.(subscription).informer.GetStore().List()
+		result = make([]*RootRoot, 0, len(items))
+		for _, v := range items {
+			item, _ := v.(*baseroottsmtanzuvmwarecomv1.Root)
+			if !selector.Matches(k8slabels.Set(item.Labels)) {
+				continue
+			}
+			result = append(result, &RootRoot{
+				client: group.client,
+				Root:   item,
+			})
+		}
 	} else {
+		if cacheable {
+			opts.Limit = 0
+		}
 		list, err := group.client.baseClient.RootTsmV1().
 			Roots().List(ctx, opts)
 		if err != nil {
@@ -1254,7 +1296,7 @@ func (c *Clientset) DeleteRootRoot(ctx context.Context) (err error) {
 // GetConfig returns child of given type
 func (obj *RootRoot) GetConfig(ctx context.Context) (
 	result *ConfigConfig, err error) {
-	children, err := obj.client.childNamesRootRootConfig(ctx, obj.Name, obj.GetLabels())
+	children, err := obj.client.childNamesRootRootConfig(ctx, obj.Name, obj.GetLabels(), false)
 	if err != nil {
 		return nil, err
 	}
@@ -1297,7 +1339,7 @@ func (obj *RootRoot) AddConfig(ctx context.Context,
 // and parents names and deletes it.
 
 func (obj *RootRoot) DeleteConfig(ctx context.Context) (err error) {
-	children, err := obj.client.childNamesRootRootConfig(ctx, obj.Name, obj.GetLabels())
+	children, err := obj.client.childNamesRootRootConfig(ctx, obj.Name, obj.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -1359,7 +1401,12 @@ func (c *rootRootTsmV1Chainer) link(key string, informer cache.SharedIndexInform
 	reg, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{})
 
 	if err != nil {
-		logger.Errorf("[link] registering the cache handler for roots.root.tsm.tanzu.vmware.com failed: %v", err)
+		// Registration only fails on an informer that has already stopped. Drop the subscription so
+		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		logger.Errorf("[link] registering the cache handler for roots.root.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
+		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
+			close(sub.(subscription).stop)
+		}
 		return
 	}
 	setSyncRegistration(key, reg)
@@ -1763,7 +1810,7 @@ func (group *ConfigTsmV1) DeleteConfigByName(ctx context.Context, hashedName str
 		return fmt.Errorf("cannot be deleted as %s exists", blocker)
 	}
 
-	GNSChildren, err := group.client.childNamesConfigConfigGNS(ctx, hashedName, result.GetLabels())
+	GNSChildren, err := group.client.childNamesConfigConfigGNS(ctx, hashedName, result.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -1775,7 +1822,7 @@ func (group *ConfigTsmV1) DeleteConfigByName(ctx context.Context, hashedName str
 		RemoveChild("configs.config.tsm.tanzu.vmware.com", hashedName, "gnses.gns.tsm.tanzu.vmware.com", child)
 	}
 
-	DNSChildren, err := group.client.childNamesConfigConfigDNS(ctx, hashedName, result.GetLabels())
+	DNSChildren, err := group.client.childNamesConfigConfigDNS(ctx, hashedName, result.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -1787,7 +1834,7 @@ func (group *ConfigTsmV1) DeleteConfigByName(ctx context.Context, hashedName str
 		RemoveChild("configs.config.tsm.tanzu.vmware.com", hashedName, "dnses.gns.tsm.tanzu.vmware.com", child)
 	}
 
-	VMPPoliciesChildren, err := group.client.childNamesConfigConfigVMPPolicies(ctx, hashedName, result.GetLabels())
+	VMPPoliciesChildren, err := group.client.childNamesConfigConfigVMPPolicies(ctx, hashedName, result.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -1799,7 +1846,7 @@ func (group *ConfigTsmV1) DeleteConfigByName(ctx context.Context, hashedName str
 		RemoveChild("configs.config.tsm.tanzu.vmware.com", hashedName, "vmpolicies.policypkg.tsm.tanzu.vmware.com", child)
 	}
 
-	DomainChildren, err := group.client.childNamesConfigConfigDomain(ctx, hashedName, result.GetLabels())
+	DomainChildren, err := group.client.childNamesConfigConfigDomain(ctx, hashedName, result.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -1811,7 +1858,7 @@ func (group *ConfigTsmV1) DeleteConfigByName(ctx context.Context, hashedName str
 		RemoveChild("configs.config.tsm.tanzu.vmware.com", hashedName, "domains.config.tsm.tanzu.vmware.com", child)
 	}
 
-	FooExampleChildren, err := group.client.childNamesConfigConfigFooExample(ctx, hashedName, result.GetLabels())
+	FooExampleChildren, err := group.client.childNamesConfigConfigFooExample(ctx, hashedName, result.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -1823,7 +1870,7 @@ func (group *ConfigTsmV1) DeleteConfigByName(ctx context.Context, hashedName str
 		RemoveChild("configs.config.tsm.tanzu.vmware.com", hashedName, "footypeabcs.config.tsm.tanzu.vmware.com", child)
 	}
 
-	SvcGrpInfoChildren, err := group.client.childNamesConfigConfigSvcGrpInfo(ctx, hashedName, result.GetLabels())
+	SvcGrpInfoChildren, err := group.client.childNamesConfigConfigSvcGrpInfo(ctx, hashedName, result.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -1893,21 +1940,31 @@ func (group *ConfigTsmV1) DeleteConfigByName(ctx context.Context, hashedName str
 
 // serverChildrenConfigConfigGNS lists the GNS children of a
 // ConfigConfig (whose labels are parentLabels) from the server, bypassing the cache. It
-// is the answer while the gnses.gns.tsm.tanzu.vmware.com informer has not finished its initial list, when the
-// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
-// cannot tell whether children exist, and must not assume they do not.
+// is the answer while the gnses.gns.tsm.tanzu.vmware.com informer has not finished its initial list (or, for
+// destructive callers, was never started), when the parent/child cache may be missing children. A
+// failed list wraps ErrCacheNotSynced: the caller cannot tell whether children exist, and must not
+// assume they do not.
 func (c *Clientset) serverChildrenConfigConfigGNS(ctx context.Context,
 	parentLabels map[string]string) ([]basegnstsmtanzuvmwarecomv1.Gns, error) {
 	opts, err := childListOptions(parentLabels, "configs.config.tsm.tanzu.vmware.com")
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+		return nil, fmt.Errorf("listing gnses.gns.tsm.tanzu.vmware.com children from the server: %w", err)
 	}
-	opts.Limit = 0
-	list, err := c.baseClient.GnsTsmV1().Gnses().List(ctx, opts)
-	if err != nil {
-		return nil, fmt.Errorf("%w: listing gnses.gns.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	// Each page is a quorum read (no resourceVersion): a cached read could miss a child created a
+	// moment ago, which is the false "not found" this fallback exists to avoid.
+	opts.Limit = childListPageSize
+	var items []basegnstsmtanzuvmwarecomv1.Gns
+	for {
+		list, err := c.baseClient.GnsTsmV1().Gnses().List(ctx, opts)
+		if err != nil {
+			return nil, fmt.Errorf("%w: listing gnses.gns.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+		}
+		items = append(items, list.Items...)
+		if list.Continue == "" {
+			return items, nil
+		}
+		opts.Continue = list.Continue
 	}
-	return list.Items, nil
 }
 
 // childNamesConfigConfigGNS returns the hashed names of the GNS children
@@ -1915,8 +1972,8 @@ func (c *Clientset) serverChildrenConfigConfigGNS(ctx context.Context,
 // informer has synced they come from the parent/child cache; until then the cache may be missing
 // children, so the server is asked instead.
 func (c *Clientset) childNamesConfigConfigGNS(ctx context.Context,
-	hashedName string, parentLabels map[string]string) ([]string, error) {
-	if !cacheCold("gnses.gns.tsm.tanzu.vmware.com") {
+	hashedName string, parentLabels map[string]string, destructive bool) ([]string, error) {
+	if !cacheStale("gnses.gns.tsm.tanzu.vmware.com", destructive) {
 		return GetChildren("configs.config.tsm.tanzu.vmware.com", hashedName, "gnses.gns.tsm.tanzu.vmware.com"), nil
 	}
 	logger.Debugf("[childNames] gnses.gns.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
@@ -1933,21 +1990,31 @@ func (c *Clientset) childNamesConfigConfigGNS(ctx context.Context,
 
 // serverChildrenConfigConfigDNS lists the DNS children of a
 // ConfigConfig (whose labels are parentLabels) from the server, bypassing the cache. It
-// is the answer while the dnses.gns.tsm.tanzu.vmware.com informer has not finished its initial list, when the
-// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
-// cannot tell whether children exist, and must not assume they do not.
+// is the answer while the dnses.gns.tsm.tanzu.vmware.com informer has not finished its initial list (or, for
+// destructive callers, was never started), when the parent/child cache may be missing children. A
+// failed list wraps ErrCacheNotSynced: the caller cannot tell whether children exist, and must not
+// assume they do not.
 func (c *Clientset) serverChildrenConfigConfigDNS(ctx context.Context,
 	parentLabels map[string]string) ([]basegnstsmtanzuvmwarecomv1.Dns, error) {
 	opts, err := childListOptions(parentLabels, "configs.config.tsm.tanzu.vmware.com")
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+		return nil, fmt.Errorf("listing dnses.gns.tsm.tanzu.vmware.com children from the server: %w", err)
 	}
-	opts.Limit = 0
-	list, err := c.baseClient.GnsTsmV1().Dnses().List(ctx, opts)
-	if err != nil {
-		return nil, fmt.Errorf("%w: listing dnses.gns.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	// Each page is a quorum read (no resourceVersion): a cached read could miss a child created a
+	// moment ago, which is the false "not found" this fallback exists to avoid.
+	opts.Limit = childListPageSize
+	var items []basegnstsmtanzuvmwarecomv1.Dns
+	for {
+		list, err := c.baseClient.GnsTsmV1().Dnses().List(ctx, opts)
+		if err != nil {
+			return nil, fmt.Errorf("%w: listing dnses.gns.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+		}
+		items = append(items, list.Items...)
+		if list.Continue == "" {
+			return items, nil
+		}
+		opts.Continue = list.Continue
 	}
-	return list.Items, nil
 }
 
 // childNamesConfigConfigDNS returns the hashed names of the DNS children
@@ -1955,8 +2022,8 @@ func (c *Clientset) serverChildrenConfigConfigDNS(ctx context.Context,
 // informer has synced they come from the parent/child cache; until then the cache may be missing
 // children, so the server is asked instead.
 func (c *Clientset) childNamesConfigConfigDNS(ctx context.Context,
-	hashedName string, parentLabels map[string]string) ([]string, error) {
-	if !cacheCold("dnses.gns.tsm.tanzu.vmware.com") {
+	hashedName string, parentLabels map[string]string, destructive bool) ([]string, error) {
+	if !cacheStale("dnses.gns.tsm.tanzu.vmware.com", destructive) {
 		return GetChildren("configs.config.tsm.tanzu.vmware.com", hashedName, "dnses.gns.tsm.tanzu.vmware.com"), nil
 	}
 	logger.Debugf("[childNames] dnses.gns.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
@@ -1973,21 +2040,31 @@ func (c *Clientset) childNamesConfigConfigDNS(ctx context.Context,
 
 // serverChildrenConfigConfigVMPPolicies lists the VMPPolicies children of a
 // ConfigConfig (whose labels are parentLabels) from the server, bypassing the cache. It
-// is the answer while the vmpolicies.policypkg.tsm.tanzu.vmware.com informer has not finished its initial list, when the
-// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
-// cannot tell whether children exist, and must not assume they do not.
+// is the answer while the vmpolicies.policypkg.tsm.tanzu.vmware.com informer has not finished its initial list (or, for
+// destructive callers, was never started), when the parent/child cache may be missing children. A
+// failed list wraps ErrCacheNotSynced: the caller cannot tell whether children exist, and must not
+// assume they do not.
 func (c *Clientset) serverChildrenConfigConfigVMPPolicies(ctx context.Context,
 	parentLabels map[string]string) ([]basepolicypkgtsmtanzuvmwarecomv1.VMpolicy, error) {
 	opts, err := childListOptions(parentLabels, "configs.config.tsm.tanzu.vmware.com")
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+		return nil, fmt.Errorf("listing vmpolicies.policypkg.tsm.tanzu.vmware.com children from the server: %w", err)
 	}
-	opts.Limit = 0
-	list, err := c.baseClient.PolicypkgTsmV1().VMpolicies().List(ctx, opts)
-	if err != nil {
-		return nil, fmt.Errorf("%w: listing vmpolicies.policypkg.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	// Each page is a quorum read (no resourceVersion): a cached read could miss a child created a
+	// moment ago, which is the false "not found" this fallback exists to avoid.
+	opts.Limit = childListPageSize
+	var items []basepolicypkgtsmtanzuvmwarecomv1.VMpolicy
+	for {
+		list, err := c.baseClient.PolicypkgTsmV1().VMpolicies().List(ctx, opts)
+		if err != nil {
+			return nil, fmt.Errorf("%w: listing vmpolicies.policypkg.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+		}
+		items = append(items, list.Items...)
+		if list.Continue == "" {
+			return items, nil
+		}
+		opts.Continue = list.Continue
 	}
-	return list.Items, nil
 }
 
 // childNamesConfigConfigVMPPolicies returns the hashed names of the VMPPolicies children
@@ -1995,8 +2072,8 @@ func (c *Clientset) serverChildrenConfigConfigVMPPolicies(ctx context.Context,
 // informer has synced they come from the parent/child cache; until then the cache may be missing
 // children, so the server is asked instead.
 func (c *Clientset) childNamesConfigConfigVMPPolicies(ctx context.Context,
-	hashedName string, parentLabels map[string]string) ([]string, error) {
-	if !cacheCold("vmpolicies.policypkg.tsm.tanzu.vmware.com") {
+	hashedName string, parentLabels map[string]string, destructive bool) ([]string, error) {
+	if !cacheStale("vmpolicies.policypkg.tsm.tanzu.vmware.com", destructive) {
 		return GetChildren("configs.config.tsm.tanzu.vmware.com", hashedName, "vmpolicies.policypkg.tsm.tanzu.vmware.com"), nil
 	}
 	logger.Debugf("[childNames] vmpolicies.policypkg.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
@@ -2013,21 +2090,31 @@ func (c *Clientset) childNamesConfigConfigVMPPolicies(ctx context.Context,
 
 // serverChildrenConfigConfigDomain lists the Domain children of a
 // ConfigConfig (whose labels are parentLabels) from the server, bypassing the cache. It
-// is the answer while the domains.config.tsm.tanzu.vmware.com informer has not finished its initial list, when the
-// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
-// cannot tell whether children exist, and must not assume they do not.
+// is the answer while the domains.config.tsm.tanzu.vmware.com informer has not finished its initial list (or, for
+// destructive callers, was never started), when the parent/child cache may be missing children. A
+// failed list wraps ErrCacheNotSynced: the caller cannot tell whether children exist, and must not
+// assume they do not.
 func (c *Clientset) serverChildrenConfigConfigDomain(ctx context.Context,
 	parentLabels map[string]string) ([]baseconfigtsmtanzuvmwarecomv1.Domain, error) {
 	opts, err := childListOptions(parentLabels, "configs.config.tsm.tanzu.vmware.com")
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+		return nil, fmt.Errorf("listing domains.config.tsm.tanzu.vmware.com children from the server: %w", err)
 	}
-	opts.Limit = 0
-	list, err := c.baseClient.ConfigTsmV1().Domains().List(ctx, opts)
-	if err != nil {
-		return nil, fmt.Errorf("%w: listing domains.config.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	// Each page is a quorum read (no resourceVersion): a cached read could miss a child created a
+	// moment ago, which is the false "not found" this fallback exists to avoid.
+	opts.Limit = childListPageSize
+	var items []baseconfigtsmtanzuvmwarecomv1.Domain
+	for {
+		list, err := c.baseClient.ConfigTsmV1().Domains().List(ctx, opts)
+		if err != nil {
+			return nil, fmt.Errorf("%w: listing domains.config.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+		}
+		items = append(items, list.Items...)
+		if list.Continue == "" {
+			return items, nil
+		}
+		opts.Continue = list.Continue
 	}
-	return list.Items, nil
 }
 
 // childNamesConfigConfigDomain returns the hashed names of the Domain children
@@ -2035,8 +2122,8 @@ func (c *Clientset) serverChildrenConfigConfigDomain(ctx context.Context,
 // informer has synced they come from the parent/child cache; until then the cache may be missing
 // children, so the server is asked instead.
 func (c *Clientset) childNamesConfigConfigDomain(ctx context.Context,
-	hashedName string, parentLabels map[string]string) ([]string, error) {
-	if !cacheCold("domains.config.tsm.tanzu.vmware.com") {
+	hashedName string, parentLabels map[string]string, destructive bool) ([]string, error) {
+	if !cacheStale("domains.config.tsm.tanzu.vmware.com", destructive) {
 		return GetChildren("configs.config.tsm.tanzu.vmware.com", hashedName, "domains.config.tsm.tanzu.vmware.com"), nil
 	}
 	logger.Debugf("[childNames] domains.config.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
@@ -2053,21 +2140,31 @@ func (c *Clientset) childNamesConfigConfigDomain(ctx context.Context,
 
 // serverChildrenConfigConfigFooExample lists the FooExample children of a
 // ConfigConfig (whose labels are parentLabels) from the server, bypassing the cache. It
-// is the answer while the footypeabcs.config.tsm.tanzu.vmware.com informer has not finished its initial list, when the
-// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
-// cannot tell whether children exist, and must not assume they do not.
+// is the answer while the footypeabcs.config.tsm.tanzu.vmware.com informer has not finished its initial list (or, for
+// destructive callers, was never started), when the parent/child cache may be missing children. A
+// failed list wraps ErrCacheNotSynced: the caller cannot tell whether children exist, and must not
+// assume they do not.
 func (c *Clientset) serverChildrenConfigConfigFooExample(ctx context.Context,
 	parentLabels map[string]string) ([]baseconfigtsmtanzuvmwarecomv1.FooTypeABC, error) {
 	opts, err := childListOptions(parentLabels, "configs.config.tsm.tanzu.vmware.com")
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+		return nil, fmt.Errorf("listing footypeabcs.config.tsm.tanzu.vmware.com children from the server: %w", err)
 	}
-	opts.Limit = 0
-	list, err := c.baseClient.ConfigTsmV1().FooTypeABCs().List(ctx, opts)
-	if err != nil {
-		return nil, fmt.Errorf("%w: listing footypeabcs.config.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	// Each page is a quorum read (no resourceVersion): a cached read could miss a child created a
+	// moment ago, which is the false "not found" this fallback exists to avoid.
+	opts.Limit = childListPageSize
+	var items []baseconfigtsmtanzuvmwarecomv1.FooTypeABC
+	for {
+		list, err := c.baseClient.ConfigTsmV1().FooTypeABCs().List(ctx, opts)
+		if err != nil {
+			return nil, fmt.Errorf("%w: listing footypeabcs.config.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+		}
+		items = append(items, list.Items...)
+		if list.Continue == "" {
+			return items, nil
+		}
+		opts.Continue = list.Continue
 	}
-	return list.Items, nil
 }
 
 // childNamesConfigConfigFooExample returns the hashed names of the FooExample children
@@ -2075,8 +2172,8 @@ func (c *Clientset) serverChildrenConfigConfigFooExample(ctx context.Context,
 // informer has synced they come from the parent/child cache; until then the cache may be missing
 // children, so the server is asked instead.
 func (c *Clientset) childNamesConfigConfigFooExample(ctx context.Context,
-	hashedName string, parentLabels map[string]string) ([]string, error) {
-	if !cacheCold("footypeabcs.config.tsm.tanzu.vmware.com") {
+	hashedName string, parentLabels map[string]string, destructive bool) ([]string, error) {
+	if !cacheStale("footypeabcs.config.tsm.tanzu.vmware.com", destructive) {
 		return GetChildren("configs.config.tsm.tanzu.vmware.com", hashedName, "footypeabcs.config.tsm.tanzu.vmware.com"), nil
 	}
 	logger.Debugf("[childNames] footypeabcs.config.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
@@ -2093,21 +2190,31 @@ func (c *Clientset) childNamesConfigConfigFooExample(ctx context.Context,
 
 // serverChildrenConfigConfigSvcGrpInfo lists the SvcGrpInfo children of a
 // ConfigConfig (whose labels are parentLabels) from the server, bypassing the cache. It
-// is the answer while the svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com informer has not finished its initial list, when the
-// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
-// cannot tell whether children exist, and must not assume they do not.
+// is the answer while the svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com informer has not finished its initial list (or, for
+// destructive callers, was never started), when the parent/child cache may be missing children. A
+// failed list wraps ErrCacheNotSynced: the caller cannot tell whether children exist, and must not
+// assume they do not.
 func (c *Clientset) serverChildrenConfigConfigSvcGrpInfo(ctx context.Context,
 	parentLabels map[string]string) ([]baseservicegrouptsmtanzuvmwarecomv1.SvcGroupLinkInfo, error) {
 	opts, err := childListOptions(parentLabels, "configs.config.tsm.tanzu.vmware.com")
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+		return nil, fmt.Errorf("listing svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com children from the server: %w", err)
 	}
-	opts.Limit = 0
-	list, err := c.baseClient.ServicegroupTsmV1().SvcGroupLinkInfos().List(ctx, opts)
-	if err != nil {
-		return nil, fmt.Errorf("%w: listing svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	// Each page is a quorum read (no resourceVersion): a cached read could miss a child created a
+	// moment ago, which is the false "not found" this fallback exists to avoid.
+	opts.Limit = childListPageSize
+	var items []baseservicegrouptsmtanzuvmwarecomv1.SvcGroupLinkInfo
+	for {
+		list, err := c.baseClient.ServicegroupTsmV1().SvcGroupLinkInfos().List(ctx, opts)
+		if err != nil {
+			return nil, fmt.Errorf("%w: listing svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+		}
+		items = append(items, list.Items...)
+		if list.Continue == "" {
+			return items, nil
+		}
+		opts.Continue = list.Continue
 	}
-	return list.Items, nil
 }
 
 // childNamesConfigConfigSvcGrpInfo returns the hashed names of the SvcGrpInfo children
@@ -2115,8 +2222,8 @@ func (c *Clientset) serverChildrenConfigConfigSvcGrpInfo(ctx context.Context,
 // informer has synced they come from the parent/child cache; until then the cache may be missing
 // children, so the server is asked instead.
 func (c *Clientset) childNamesConfigConfigSvcGrpInfo(ctx context.Context,
-	hashedName string, parentLabels map[string]string) ([]string, error) {
-	if !cacheCold("svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com") {
+	hashedName string, parentLabels map[string]string, destructive bool) ([]string, error) {
+	if !cacheStale("svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com", destructive) {
 		return GetChildren("configs.config.tsm.tanzu.vmware.com", hashedName, "svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com"), nil
 	}
 	logger.Debugf("[childNames] svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
@@ -2512,18 +2619,35 @@ func (group *ConfigTsmV1) ListConfigs(ctx context.Context,
 	opts metav1.ListOptions) (result []*ConfigConfig, err error) {
 	key := "configs.config.tsm.tanzu.vmware.com"
 	// Served from the cache only once it has synced; before that it would be empty or partial,
-	// so the server answers (honouring opts). The cache is not consulted for opts either way.
-	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
-		items := s.(subscription).informer.GetStore().List()
-		result = make([]*ConfigConfig, len(items))
-		for k, v := range items {
-			item, _ := v.(*baseconfigtsmtanzuvmwarecomv1.Config)
-			result[k] = &ConfigConfig{
-				client: group.client,
-				Config: item,
+	// so the server answers. Either way the result is the same: the cache applies the label
+	// selector; field selectors and continue tokens, which it cannot answer, always go to the
+	// server; and a cold subscribed type drops Limit so it returns everything, as the cache does.
+	s, subscribed := subscriptionMap.Load(key)
+	cacheable := subscribed && opts.FieldSelector == "" && opts.Continue == ""
+	if cacheable && s.(subscription).hasSynced() {
+		selector := k8slabels.Everything()
+		if opts.LabelSelector != "" {
+			var parseErr error
+			if selector, parseErr = k8slabels.Parse(opts.LabelSelector); parseErr != nil {
+				return nil, parseErr
 			}
 		}
+		items := s.(subscription).informer.GetStore().List()
+		result = make([]*ConfigConfig, 0, len(items))
+		for _, v := range items {
+			item, _ := v.(*baseconfigtsmtanzuvmwarecomv1.Config)
+			if !selector.Matches(k8slabels.Set(item.Labels)) {
+				continue
+			}
+			result = append(result, &ConfigConfig{
+				client: group.client,
+				Config: item,
+			})
+		}
 	} else {
+		if cacheable {
+			opts.Limit = 0
+		}
 		list, err := group.client.baseClient.ConfigTsmV1().
 			Configs().List(ctx, opts)
 		if err != nil {
@@ -2575,7 +2699,7 @@ func (obj *ConfigConfig) GetParent(ctx context.Context) (result *RootRoot, err e
 // GetGNS returns child of given type
 func (obj *ConfigConfig) GetGNS(ctx context.Context) (
 	result *GnsGns, err error) {
-	children, err := obj.client.childNamesConfigConfigGNS(ctx, obj.Name, obj.GetLabels())
+	children, err := obj.client.childNamesConfigConfigGNS(ctx, obj.Name, obj.GetLabels(), false)
 	if err != nil {
 		return nil, err
 	}
@@ -2618,7 +2742,7 @@ func (obj *ConfigConfig) AddGNS(ctx context.Context,
 // and parents names and deletes it.
 
 func (obj *ConfigConfig) DeleteGNS(ctx context.Context) (err error) {
-	children, err := obj.client.childNamesConfigConfigGNS(ctx, obj.Name, obj.GetLabels())
+	children, err := obj.client.childNamesConfigConfigGNS(ctx, obj.Name, obj.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -2645,7 +2769,7 @@ func (obj *ConfigConfig) DeleteGNS(ctx context.Context) (err error) {
 // GetDNS returns child of given type
 func (obj *ConfigConfig) GetDNS(ctx context.Context) (
 	result *GnsDns, err error) {
-	children, err := obj.client.childNamesConfigConfigDNS(ctx, obj.Name, obj.GetLabels())
+	children, err := obj.client.childNamesConfigConfigDNS(ctx, obj.Name, obj.GetLabels(), false)
 	if err != nil {
 		return nil, err
 	}
@@ -2694,7 +2818,7 @@ func (obj *ConfigConfig) AddDNS(ctx context.Context,
 // and parents names and deletes it.
 
 func (obj *ConfigConfig) DeleteDNS(ctx context.Context) (err error) {
-	children, err := obj.client.childNamesConfigConfigDNS(ctx, obj.Name, obj.GetLabels())
+	children, err := obj.client.childNamesConfigConfigDNS(ctx, obj.Name, obj.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -2721,7 +2845,7 @@ func (obj *ConfigConfig) DeleteDNS(ctx context.Context) (err error) {
 // GetVMPPolicies returns child of given type
 func (obj *ConfigConfig) GetVMPPolicies(ctx context.Context) (
 	result *PolicypkgVMpolicy, err error) {
-	children, err := obj.client.childNamesConfigConfigVMPPolicies(ctx, obj.Name, obj.GetLabels())
+	children, err := obj.client.childNamesConfigConfigVMPPolicies(ctx, obj.Name, obj.GetLabels(), false)
 	if err != nil {
 		return nil, err
 	}
@@ -2764,7 +2888,7 @@ func (obj *ConfigConfig) AddVMPPolicies(ctx context.Context,
 // and parents names and deletes it.
 
 func (obj *ConfigConfig) DeleteVMPPolicies(ctx context.Context) (err error) {
-	children, err := obj.client.childNamesConfigConfigVMPPolicies(ctx, obj.Name, obj.GetLabels())
+	children, err := obj.client.childNamesConfigConfigVMPPolicies(ctx, obj.Name, obj.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -2791,7 +2915,7 @@ func (obj *ConfigConfig) DeleteVMPPolicies(ctx context.Context) (err error) {
 // GetDomain returns child of given type
 func (obj *ConfigConfig) GetDomain(ctx context.Context) (
 	result *ConfigDomain, err error) {
-	children, err := obj.client.childNamesConfigConfigDomain(ctx, obj.Name, obj.GetLabels())
+	children, err := obj.client.childNamesConfigConfigDomain(ctx, obj.Name, obj.GetLabels(), false)
 	if err != nil {
 		return nil, err
 	}
@@ -2834,7 +2958,7 @@ func (obj *ConfigConfig) AddDomain(ctx context.Context,
 // and parents names and deletes it.
 
 func (obj *ConfigConfig) DeleteDomain(ctx context.Context) (err error) {
-	children, err := obj.client.childNamesConfigConfigDomain(ctx, obj.Name, obj.GetLabels())
+	children, err := obj.client.childNamesConfigConfigDomain(ctx, obj.Name, obj.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -2895,7 +3019,7 @@ func (n *ConfigConfigFooExample) Next(ctx context.Context) (*ConfigFooTypeABC, e
 func (obj *ConfigConfig) GetAllFooExampleIter(ctx context.Context) (
 	result ConfigConfigFooExample) {
 	result.client = obj.client
-	names, err := obj.client.childNamesConfigConfigFooExample(ctx, obj.Name, obj.GetLabels())
+	names, err := obj.client.childNamesConfigConfigFooExample(ctx, obj.Name, obj.GetLabels(), false)
 	if err != nil {
 		result.err = err
 		return
@@ -3007,7 +3131,7 @@ func (obj *ConfigConfig) DeleteFooExample(ctx context.Context, displayName strin
 	}
 	parentLabels["configs.config.tsm.tanzu.vmware.com"] = obj.DisplayName()
 	childHashName := helper.GetHashedName("footypeabcs.config.tsm.tanzu.vmware.com", parentLabels, displayName)
-	cold := cacheCold("footypeabcs.config.tsm.tanzu.vmware.com")
+	cold := cacheStale("footypeabcs.config.tsm.tanzu.vmware.com", true)
 	if !cold && IsChildExists("configs.config.tsm.tanzu.vmware.com", obj.Name, "footypeabcs.config.tsm.tanzu.vmware.com", childHashName) == false {
 		return NewChildNotFound(obj.DisplayName(), "Config.Config", "FooExample", displayName)
 	}
@@ -3030,7 +3154,7 @@ func (obj *ConfigConfig) DeleteFooExample(ctx context.Context, displayName strin
 // GetSvcGrpInfo returns child of given type
 func (obj *ConfigConfig) GetSvcGrpInfo(ctx context.Context) (
 	result *ServicegroupSvcGroupLinkInfo, err error) {
-	children, err := obj.client.childNamesConfigConfigSvcGrpInfo(ctx, obj.Name, obj.GetLabels())
+	children, err := obj.client.childNamesConfigConfigSvcGrpInfo(ctx, obj.Name, obj.GetLabels(), false)
 	if err != nil {
 		return nil, err
 	}
@@ -3073,7 +3197,7 @@ func (obj *ConfigConfig) AddSvcGrpInfo(ctx context.Context,
 // and parents names and deletes it.
 
 func (obj *ConfigConfig) DeleteSvcGrpInfo(ctx context.Context) (err error) {
-	children, err := obj.client.childNamesConfigConfigSvcGrpInfo(ctx, obj.Name, obj.GetLabels())
+	children, err := obj.client.childNamesConfigConfigSvcGrpInfo(ctx, obj.Name, obj.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -3202,7 +3326,12 @@ func (c *configConfigTsmV1Chainer) link(key string, informer cache.SharedIndexIn
 	}
 
 	if err != nil {
-		logger.Errorf("[link] registering the cache handler for configs.config.tsm.tanzu.vmware.com failed: %v", err)
+		// Registration only fails on an informer that has already stopped. Drop the subscription so
+		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		logger.Errorf("[link] registering the cache handler for configs.config.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
+		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
+			close(sub.(subscription).stop)
+		}
 		return
 	}
 	setSyncRegistration(key, reg)
@@ -4301,18 +4430,35 @@ func (group *ConfigTsmV1) ListFooTypeABCs(ctx context.Context,
 	opts metav1.ListOptions) (result []*ConfigFooTypeABC, err error) {
 	key := "footypeabcs.config.tsm.tanzu.vmware.com"
 	// Served from the cache only once it has synced; before that it would be empty or partial,
-	// so the server answers (honouring opts). The cache is not consulted for opts either way.
-	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
-		items := s.(subscription).informer.GetStore().List()
-		result = make([]*ConfigFooTypeABC, len(items))
-		for k, v := range items {
-			item, _ := v.(*baseconfigtsmtanzuvmwarecomv1.FooTypeABC)
-			result[k] = &ConfigFooTypeABC{
-				client:     group.client,
-				FooTypeABC: item,
+	// so the server answers. Either way the result is the same: the cache applies the label
+	// selector; field selectors and continue tokens, which it cannot answer, always go to the
+	// server; and a cold subscribed type drops Limit so it returns everything, as the cache does.
+	s, subscribed := subscriptionMap.Load(key)
+	cacheable := subscribed && opts.FieldSelector == "" && opts.Continue == ""
+	if cacheable && s.(subscription).hasSynced() {
+		selector := k8slabels.Everything()
+		if opts.LabelSelector != "" {
+			var parseErr error
+			if selector, parseErr = k8slabels.Parse(opts.LabelSelector); parseErr != nil {
+				return nil, parseErr
 			}
 		}
+		items := s.(subscription).informer.GetStore().List()
+		result = make([]*ConfigFooTypeABC, 0, len(items))
+		for _, v := range items {
+			item, _ := v.(*baseconfigtsmtanzuvmwarecomv1.FooTypeABC)
+			if !selector.Matches(k8slabels.Set(item.Labels)) {
+				continue
+			}
+			result = append(result, &ConfigFooTypeABC{
+				client:     group.client,
+				FooTypeABC: item,
+			})
+		}
 	} else {
+		if cacheable {
+			opts.Limit = 0
+		}
 		list, err := group.client.baseClient.ConfigTsmV1().
 			FooTypeABCs().List(ctx, opts)
 		if err != nil {
@@ -4402,7 +4548,12 @@ func (c *footypeabcConfigTsmV1Chainer) link(key string, informer cache.SharedInd
 	}
 
 	if err != nil {
-		logger.Errorf("[link] registering the cache handler for footypeabcs.config.tsm.tanzu.vmware.com failed: %v", err)
+		// Registration only fails on an informer that has already stopped. Drop the subscription so
+		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		logger.Errorf("[link] registering the cache handler for footypeabcs.config.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
+		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
+			close(sub.(subscription).stop)
+		}
 		return
 	}
 	setSyncRegistration(key, reg)
@@ -5271,18 +5422,35 @@ func (group *ConfigTsmV1) ListDomains(ctx context.Context,
 	opts metav1.ListOptions) (result []*ConfigDomain, err error) {
 	key := "domains.config.tsm.tanzu.vmware.com"
 	// Served from the cache only once it has synced; before that it would be empty or partial,
-	// so the server answers (honouring opts). The cache is not consulted for opts either way.
-	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
-		items := s.(subscription).informer.GetStore().List()
-		result = make([]*ConfigDomain, len(items))
-		for k, v := range items {
-			item, _ := v.(*baseconfigtsmtanzuvmwarecomv1.Domain)
-			result[k] = &ConfigDomain{
-				client: group.client,
-				Domain: item,
+	// so the server answers. Either way the result is the same: the cache applies the label
+	// selector; field selectors and continue tokens, which it cannot answer, always go to the
+	// server; and a cold subscribed type drops Limit so it returns everything, as the cache does.
+	s, subscribed := subscriptionMap.Load(key)
+	cacheable := subscribed && opts.FieldSelector == "" && opts.Continue == ""
+	if cacheable && s.(subscription).hasSynced() {
+		selector := k8slabels.Everything()
+		if opts.LabelSelector != "" {
+			var parseErr error
+			if selector, parseErr = k8slabels.Parse(opts.LabelSelector); parseErr != nil {
+				return nil, parseErr
 			}
 		}
+		items := s.(subscription).informer.GetStore().List()
+		result = make([]*ConfigDomain, 0, len(items))
+		for _, v := range items {
+			item, _ := v.(*baseconfigtsmtanzuvmwarecomv1.Domain)
+			if !selector.Matches(k8slabels.Set(item.Labels)) {
+				continue
+			}
+			result = append(result, &ConfigDomain{
+				client: group.client,
+				Domain: item,
+			})
+		}
 	} else {
+		if cacheable {
+			opts.Limit = 0
+		}
 		list, err := group.client.baseClient.ConfigTsmV1().
 			Domains().List(ctx, opts)
 		if err != nil {
@@ -5372,7 +5540,12 @@ func (c *domainConfigTsmV1Chainer) link(key string, informer cache.SharedIndexIn
 	}
 
 	if err != nil {
-		logger.Errorf("[link] registering the cache handler for domains.config.tsm.tanzu.vmware.com failed: %v", err)
+		// Registration only fails on an informer that has already stopped. Drop the subscription so
+		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		logger.Errorf("[link] registering the cache handler for domains.config.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
+		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
+			close(sub.(subscription).stop)
+		}
 		return
 	}
 	setSyncRegistration(key, reg)
@@ -6073,18 +6246,35 @@ func (group *GnsTsmV1) ListFoos(ctx context.Context,
 	opts metav1.ListOptions) (result []*GnsFoo, err error) {
 	key := "foos.gns.tsm.tanzu.vmware.com"
 	// Served from the cache only once it has synced; before that it would be empty or partial,
-	// so the server answers (honouring opts). The cache is not consulted for opts either way.
-	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
-		items := s.(subscription).informer.GetStore().List()
-		result = make([]*GnsFoo, len(items))
-		for k, v := range items {
-			item, _ := v.(*basegnstsmtanzuvmwarecomv1.Foo)
-			result[k] = &GnsFoo{
-				client: group.client,
-				Foo:    item,
+	// so the server answers. Either way the result is the same: the cache applies the label
+	// selector; field selectors and continue tokens, which it cannot answer, always go to the
+	// server; and a cold subscribed type drops Limit so it returns everything, as the cache does.
+	s, subscribed := subscriptionMap.Load(key)
+	cacheable := subscribed && opts.FieldSelector == "" && opts.Continue == ""
+	if cacheable && s.(subscription).hasSynced() {
+		selector := k8slabels.Everything()
+		if opts.LabelSelector != "" {
+			var parseErr error
+			if selector, parseErr = k8slabels.Parse(opts.LabelSelector); parseErr != nil {
+				return nil, parseErr
 			}
 		}
+		items := s.(subscription).informer.GetStore().List()
+		result = make([]*GnsFoo, 0, len(items))
+		for _, v := range items {
+			item, _ := v.(*basegnstsmtanzuvmwarecomv1.Foo)
+			if !selector.Matches(k8slabels.Set(item.Labels)) {
+				continue
+			}
+			result = append(result, &GnsFoo{
+				client: group.client,
+				Foo:    item,
+			})
+		}
 	} else {
+		if cacheable {
+			opts.Limit = 0
+		}
 		list, err := group.client.baseClient.GnsTsmV1().
 			Foos().List(ctx, opts)
 		if err != nil {
@@ -6174,7 +6364,12 @@ func (c *fooGnsTsmV1Chainer) link(key string, informer cache.SharedIndexInformer
 	}
 
 	if err != nil {
-		logger.Errorf("[link] registering the cache handler for foos.gns.tsm.tanzu.vmware.com failed: %v", err)
+		// Registration only fails on an informer that has already stopped. Drop the subscription so
+		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		logger.Errorf("[link] registering the cache handler for foos.gns.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
+		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
+			close(sub.(subscription).stop)
+		}
 		return
 	}
 	setSyncRegistration(key, reg)
@@ -6691,7 +6886,7 @@ func (group *GnsTsmV1) FinalizeDeleteGnsByName(ctx context.Context, hashedName s
 		labels = result.GetLabels()
 	}
 
-	GnsServiceGroupsChildren, err := group.client.childNamesGnsGnsGnsServiceGroups(ctx, hashedName, labels)
+	GnsServiceGroupsChildren, err := group.client.childNamesGnsGnsGnsServiceGroups(ctx, hashedName, labels, true)
 	if err != nil {
 		return err
 	}
@@ -6702,7 +6897,7 @@ func (group *GnsTsmV1) FinalizeDeleteGnsByName(ctx context.Context, hashedName s
 		RemoveChild("gnses.gns.tsm.tanzu.vmware.com", hashedName, "svcgroups.servicegroup.tsm.tanzu.vmware.com", child)
 	}
 
-	GnsAccessControlPolicyChildren, err := group.client.childNamesGnsGnsGnsAccessControlPolicy(ctx, hashedName, labels)
+	GnsAccessControlPolicyChildren, err := group.client.childNamesGnsGnsGnsAccessControlPolicy(ctx, hashedName, labels, true)
 	if err != nil {
 		return err
 	}
@@ -6713,7 +6908,7 @@ func (group *GnsTsmV1) FinalizeDeleteGnsByName(ctx context.Context, hashedName s
 		RemoveChild("gnses.gns.tsm.tanzu.vmware.com", hashedName, "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", child)
 	}
 
-	FooChildChildren, err := group.client.childNamesGnsGnsFooChild(ctx, hashedName, labels)
+	FooChildChildren, err := group.client.childNamesGnsGnsFooChild(ctx, hashedName, labels, true)
 	if err != nil {
 		return err
 	}
@@ -6724,7 +6919,7 @@ func (group *GnsTsmV1) FinalizeDeleteGnsByName(ctx context.Context, hashedName s
 		RemoveChild("gnses.gns.tsm.tanzu.vmware.com", hashedName, "barchilds.gns.tsm.tanzu.vmware.com", child)
 	}
 
-	IgnoreChildChildren, err := group.client.childNamesGnsGnsIgnoreChild(ctx, hashedName, labels)
+	IgnoreChildChildren, err := group.client.childNamesGnsGnsIgnoreChild(ctx, hashedName, labels, true)
 	if err != nil {
 		return err
 	}
@@ -6735,7 +6930,7 @@ func (group *GnsTsmV1) FinalizeDeleteGnsByName(ctx context.Context, hashedName s
 		RemoveChild("gnses.gns.tsm.tanzu.vmware.com", hashedName, "ignorechilds.gns.tsm.tanzu.vmware.com", child)
 	}
 
-	FooChildren, err := group.client.childNamesGnsGnsFoo(ctx, hashedName, labels)
+	FooChildren, err := group.client.childNamesGnsGnsFoo(ctx, hashedName, labels, true)
 	if err != nil {
 		return err
 	}
@@ -6746,7 +6941,7 @@ func (group *GnsTsmV1) FinalizeDeleteGnsByName(ctx context.Context, hashedName s
 		RemoveChild("gnses.gns.tsm.tanzu.vmware.com", hashedName, "foos.gns.tsm.tanzu.vmware.com", child)
 	}
 
-	TestOptionalParentPathParamChildChildren, err := group.client.childNamesGnsGnsTestOptionalParentPathParamChild(ctx, hashedName, labels)
+	TestOptionalParentPathParamChildChildren, err := group.client.childNamesGnsGnsTestOptionalParentPathParamChild(ctx, hashedName, labels, true)
 	if err != nil {
 		return err
 	}
@@ -6798,21 +6993,31 @@ func (group *GnsTsmV1) FinalizeDeleteGnsByName(ctx context.Context, hashedName s
 
 // serverChildrenGnsGnsGnsServiceGroups lists the GnsServiceGroups children of a
 // GnsGns (whose labels are parentLabels) from the server, bypassing the cache. It
-// is the answer while the svcgroups.servicegroup.tsm.tanzu.vmware.com informer has not finished its initial list, when the
-// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
-// cannot tell whether children exist, and must not assume they do not.
+// is the answer while the svcgroups.servicegroup.tsm.tanzu.vmware.com informer has not finished its initial list (or, for
+// destructive callers, was never started), when the parent/child cache may be missing children. A
+// failed list wraps ErrCacheNotSynced: the caller cannot tell whether children exist, and must not
+// assume they do not.
 func (c *Clientset) serverChildrenGnsGnsGnsServiceGroups(ctx context.Context,
 	parentLabels map[string]string) ([]baseservicegrouptsmtanzuvmwarecomv1.SvcGroup, error) {
 	opts, err := childListOptions(parentLabels, "gnses.gns.tsm.tanzu.vmware.com")
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+		return nil, fmt.Errorf("listing svcgroups.servicegroup.tsm.tanzu.vmware.com children from the server: %w", err)
 	}
-	opts.Limit = 0
-	list, err := c.baseClient.ServicegroupTsmV1().SvcGroups().List(ctx, opts)
-	if err != nil {
-		return nil, fmt.Errorf("%w: listing svcgroups.servicegroup.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	// Each page is a quorum read (no resourceVersion): a cached read could miss a child created a
+	// moment ago, which is the false "not found" this fallback exists to avoid.
+	opts.Limit = childListPageSize
+	var items []baseservicegrouptsmtanzuvmwarecomv1.SvcGroup
+	for {
+		list, err := c.baseClient.ServicegroupTsmV1().SvcGroups().List(ctx, opts)
+		if err != nil {
+			return nil, fmt.Errorf("%w: listing svcgroups.servicegroup.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+		}
+		items = append(items, list.Items...)
+		if list.Continue == "" {
+			return items, nil
+		}
+		opts.Continue = list.Continue
 	}
-	return list.Items, nil
 }
 
 // childNamesGnsGnsGnsServiceGroups returns the hashed names of the GnsServiceGroups children
@@ -6820,8 +7025,8 @@ func (c *Clientset) serverChildrenGnsGnsGnsServiceGroups(ctx context.Context,
 // informer has synced they come from the parent/child cache; until then the cache may be missing
 // children, so the server is asked instead.
 func (c *Clientset) childNamesGnsGnsGnsServiceGroups(ctx context.Context,
-	hashedName string, parentLabels map[string]string) ([]string, error) {
-	if !cacheCold("svcgroups.servicegroup.tsm.tanzu.vmware.com") {
+	hashedName string, parentLabels map[string]string, destructive bool) ([]string, error) {
+	if !cacheStale("svcgroups.servicegroup.tsm.tanzu.vmware.com", destructive) {
 		return GetChildren("gnses.gns.tsm.tanzu.vmware.com", hashedName, "svcgroups.servicegroup.tsm.tanzu.vmware.com"), nil
 	}
 	logger.Debugf("[childNames] svcgroups.servicegroup.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
@@ -6838,21 +7043,31 @@ func (c *Clientset) childNamesGnsGnsGnsServiceGroups(ctx context.Context,
 
 // serverChildrenGnsGnsGnsAccessControlPolicy lists the GnsAccessControlPolicy children of a
 // GnsGns (whose labels are parentLabels) from the server, bypassing the cache. It
-// is the answer while the accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com informer has not finished its initial list, when the
-// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
-// cannot tell whether children exist, and must not assume they do not.
+// is the answer while the accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com informer has not finished its initial list (or, for
+// destructive callers, was never started), when the parent/child cache may be missing children. A
+// failed list wraps ErrCacheNotSynced: the caller cannot tell whether children exist, and must not
+// assume they do not.
 func (c *Clientset) serverChildrenGnsGnsGnsAccessControlPolicy(ctx context.Context,
 	parentLabels map[string]string) ([]basepolicypkgtsmtanzuvmwarecomv1.AccessControlPolicy, error) {
 	opts, err := childListOptions(parentLabels, "gnses.gns.tsm.tanzu.vmware.com")
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+		return nil, fmt.Errorf("listing accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com children from the server: %w", err)
 	}
-	opts.Limit = 0
-	list, err := c.baseClient.PolicypkgTsmV1().AccessControlPolicies().List(ctx, opts)
-	if err != nil {
-		return nil, fmt.Errorf("%w: listing accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	// Each page is a quorum read (no resourceVersion): a cached read could miss a child created a
+	// moment ago, which is the false "not found" this fallback exists to avoid.
+	opts.Limit = childListPageSize
+	var items []basepolicypkgtsmtanzuvmwarecomv1.AccessControlPolicy
+	for {
+		list, err := c.baseClient.PolicypkgTsmV1().AccessControlPolicies().List(ctx, opts)
+		if err != nil {
+			return nil, fmt.Errorf("%w: listing accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+		}
+		items = append(items, list.Items...)
+		if list.Continue == "" {
+			return items, nil
+		}
+		opts.Continue = list.Continue
 	}
-	return list.Items, nil
 }
 
 // childNamesGnsGnsGnsAccessControlPolicy returns the hashed names of the GnsAccessControlPolicy children
@@ -6860,8 +7075,8 @@ func (c *Clientset) serverChildrenGnsGnsGnsAccessControlPolicy(ctx context.Conte
 // informer has synced they come from the parent/child cache; until then the cache may be missing
 // children, so the server is asked instead.
 func (c *Clientset) childNamesGnsGnsGnsAccessControlPolicy(ctx context.Context,
-	hashedName string, parentLabels map[string]string) ([]string, error) {
-	if !cacheCold("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com") {
+	hashedName string, parentLabels map[string]string, destructive bool) ([]string, error) {
+	if !cacheStale("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", destructive) {
 		return GetChildren("gnses.gns.tsm.tanzu.vmware.com", hashedName, "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com"), nil
 	}
 	logger.Debugf("[childNames] accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
@@ -6878,21 +7093,31 @@ func (c *Clientset) childNamesGnsGnsGnsAccessControlPolicy(ctx context.Context,
 
 // serverChildrenGnsGnsFooChild lists the FooChild children of a
 // GnsGns (whose labels are parentLabels) from the server, bypassing the cache. It
-// is the answer while the barchilds.gns.tsm.tanzu.vmware.com informer has not finished its initial list, when the
-// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
-// cannot tell whether children exist, and must not assume they do not.
+// is the answer while the barchilds.gns.tsm.tanzu.vmware.com informer has not finished its initial list (or, for
+// destructive callers, was never started), when the parent/child cache may be missing children. A
+// failed list wraps ErrCacheNotSynced: the caller cannot tell whether children exist, and must not
+// assume they do not.
 func (c *Clientset) serverChildrenGnsGnsFooChild(ctx context.Context,
 	parentLabels map[string]string) ([]basegnstsmtanzuvmwarecomv1.BarChild, error) {
 	opts, err := childListOptions(parentLabels, "gnses.gns.tsm.tanzu.vmware.com")
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+		return nil, fmt.Errorf("listing barchilds.gns.tsm.tanzu.vmware.com children from the server: %w", err)
 	}
-	opts.Limit = 0
-	list, err := c.baseClient.GnsTsmV1().BarChilds().List(ctx, opts)
-	if err != nil {
-		return nil, fmt.Errorf("%w: listing barchilds.gns.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	// Each page is a quorum read (no resourceVersion): a cached read could miss a child created a
+	// moment ago, which is the false "not found" this fallback exists to avoid.
+	opts.Limit = childListPageSize
+	var items []basegnstsmtanzuvmwarecomv1.BarChild
+	for {
+		list, err := c.baseClient.GnsTsmV1().BarChilds().List(ctx, opts)
+		if err != nil {
+			return nil, fmt.Errorf("%w: listing barchilds.gns.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+		}
+		items = append(items, list.Items...)
+		if list.Continue == "" {
+			return items, nil
+		}
+		opts.Continue = list.Continue
 	}
-	return list.Items, nil
 }
 
 // childNamesGnsGnsFooChild returns the hashed names of the FooChild children
@@ -6900,8 +7125,8 @@ func (c *Clientset) serverChildrenGnsGnsFooChild(ctx context.Context,
 // informer has synced they come from the parent/child cache; until then the cache may be missing
 // children, so the server is asked instead.
 func (c *Clientset) childNamesGnsGnsFooChild(ctx context.Context,
-	hashedName string, parentLabels map[string]string) ([]string, error) {
-	if !cacheCold("barchilds.gns.tsm.tanzu.vmware.com") {
+	hashedName string, parentLabels map[string]string, destructive bool) ([]string, error) {
+	if !cacheStale("barchilds.gns.tsm.tanzu.vmware.com", destructive) {
 		return GetChildren("gnses.gns.tsm.tanzu.vmware.com", hashedName, "barchilds.gns.tsm.tanzu.vmware.com"), nil
 	}
 	logger.Debugf("[childNames] barchilds.gns.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
@@ -6918,21 +7143,31 @@ func (c *Clientset) childNamesGnsGnsFooChild(ctx context.Context,
 
 // serverChildrenGnsGnsIgnoreChild lists the IgnoreChild children of a
 // GnsGns (whose labels are parentLabels) from the server, bypassing the cache. It
-// is the answer while the ignorechilds.gns.tsm.tanzu.vmware.com informer has not finished its initial list, when the
-// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
-// cannot tell whether children exist, and must not assume they do not.
+// is the answer while the ignorechilds.gns.tsm.tanzu.vmware.com informer has not finished its initial list (or, for
+// destructive callers, was never started), when the parent/child cache may be missing children. A
+// failed list wraps ErrCacheNotSynced: the caller cannot tell whether children exist, and must not
+// assume they do not.
 func (c *Clientset) serverChildrenGnsGnsIgnoreChild(ctx context.Context,
 	parentLabels map[string]string) ([]basegnstsmtanzuvmwarecomv1.IgnoreChild, error) {
 	opts, err := childListOptions(parentLabels, "gnses.gns.tsm.tanzu.vmware.com")
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+		return nil, fmt.Errorf("listing ignorechilds.gns.tsm.tanzu.vmware.com children from the server: %w", err)
 	}
-	opts.Limit = 0
-	list, err := c.baseClient.GnsTsmV1().IgnoreChilds().List(ctx, opts)
-	if err != nil {
-		return nil, fmt.Errorf("%w: listing ignorechilds.gns.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	// Each page is a quorum read (no resourceVersion): a cached read could miss a child created a
+	// moment ago, which is the false "not found" this fallback exists to avoid.
+	opts.Limit = childListPageSize
+	var items []basegnstsmtanzuvmwarecomv1.IgnoreChild
+	for {
+		list, err := c.baseClient.GnsTsmV1().IgnoreChilds().List(ctx, opts)
+		if err != nil {
+			return nil, fmt.Errorf("%w: listing ignorechilds.gns.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+		}
+		items = append(items, list.Items...)
+		if list.Continue == "" {
+			return items, nil
+		}
+		opts.Continue = list.Continue
 	}
-	return list.Items, nil
 }
 
 // childNamesGnsGnsIgnoreChild returns the hashed names of the IgnoreChild children
@@ -6940,8 +7175,8 @@ func (c *Clientset) serverChildrenGnsGnsIgnoreChild(ctx context.Context,
 // informer has synced they come from the parent/child cache; until then the cache may be missing
 // children, so the server is asked instead.
 func (c *Clientset) childNamesGnsGnsIgnoreChild(ctx context.Context,
-	hashedName string, parentLabels map[string]string) ([]string, error) {
-	if !cacheCold("ignorechilds.gns.tsm.tanzu.vmware.com") {
+	hashedName string, parentLabels map[string]string, destructive bool) ([]string, error) {
+	if !cacheStale("ignorechilds.gns.tsm.tanzu.vmware.com", destructive) {
 		return GetChildren("gnses.gns.tsm.tanzu.vmware.com", hashedName, "ignorechilds.gns.tsm.tanzu.vmware.com"), nil
 	}
 	logger.Debugf("[childNames] ignorechilds.gns.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
@@ -6958,21 +7193,31 @@ func (c *Clientset) childNamesGnsGnsIgnoreChild(ctx context.Context,
 
 // serverChildrenGnsGnsFoo lists the Foo children of a
 // GnsGns (whose labels are parentLabels) from the server, bypassing the cache. It
-// is the answer while the foos.gns.tsm.tanzu.vmware.com informer has not finished its initial list, when the
-// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
-// cannot tell whether children exist, and must not assume they do not.
+// is the answer while the foos.gns.tsm.tanzu.vmware.com informer has not finished its initial list (or, for
+// destructive callers, was never started), when the parent/child cache may be missing children. A
+// failed list wraps ErrCacheNotSynced: the caller cannot tell whether children exist, and must not
+// assume they do not.
 func (c *Clientset) serverChildrenGnsGnsFoo(ctx context.Context,
 	parentLabels map[string]string) ([]basegnstsmtanzuvmwarecomv1.Foo, error) {
 	opts, err := childListOptions(parentLabels, "gnses.gns.tsm.tanzu.vmware.com")
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+		return nil, fmt.Errorf("listing foos.gns.tsm.tanzu.vmware.com children from the server: %w", err)
 	}
-	opts.Limit = 0
-	list, err := c.baseClient.GnsTsmV1().Foos().List(ctx, opts)
-	if err != nil {
-		return nil, fmt.Errorf("%w: listing foos.gns.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	// Each page is a quorum read (no resourceVersion): a cached read could miss a child created a
+	// moment ago, which is the false "not found" this fallback exists to avoid.
+	opts.Limit = childListPageSize
+	var items []basegnstsmtanzuvmwarecomv1.Foo
+	for {
+		list, err := c.baseClient.GnsTsmV1().Foos().List(ctx, opts)
+		if err != nil {
+			return nil, fmt.Errorf("%w: listing foos.gns.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+		}
+		items = append(items, list.Items...)
+		if list.Continue == "" {
+			return items, nil
+		}
+		opts.Continue = list.Continue
 	}
-	return list.Items, nil
 }
 
 // childNamesGnsGnsFoo returns the hashed names of the Foo children
@@ -6980,8 +7225,8 @@ func (c *Clientset) serverChildrenGnsGnsFoo(ctx context.Context,
 // informer has synced they come from the parent/child cache; until then the cache may be missing
 // children, so the server is asked instead.
 func (c *Clientset) childNamesGnsGnsFoo(ctx context.Context,
-	hashedName string, parentLabels map[string]string) ([]string, error) {
-	if !cacheCold("foos.gns.tsm.tanzu.vmware.com") {
+	hashedName string, parentLabels map[string]string, destructive bool) ([]string, error) {
+	if !cacheStale("foos.gns.tsm.tanzu.vmware.com", destructive) {
 		return GetChildren("gnses.gns.tsm.tanzu.vmware.com", hashedName, "foos.gns.tsm.tanzu.vmware.com"), nil
 	}
 	logger.Debugf("[childNames] foos.gns.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
@@ -6998,21 +7243,31 @@ func (c *Clientset) childNamesGnsGnsFoo(ctx context.Context,
 
 // serverChildrenGnsGnsTestOptionalParentPathParamChild lists the TestOptionalParentPathParamChild children of a
 // GnsGns (whose labels are parentLabels) from the server, bypassing the cache. It
-// is the answer while the optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com informer has not finished its initial list, when the
-// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
-// cannot tell whether children exist, and must not assume they do not.
+// is the answer while the optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com informer has not finished its initial list (or, for
+// destructive callers, was never started), when the parent/child cache may be missing children. A
+// failed list wraps ErrCacheNotSynced: the caller cannot tell whether children exist, and must not
+// assume they do not.
 func (c *Clientset) serverChildrenGnsGnsTestOptionalParentPathParamChild(ctx context.Context,
 	parentLabels map[string]string) ([]baseoptionalparentpathparamtsmtanzuvmwarecomv1.OptionalParentPathParam, error) {
 	opts, err := childListOptions(parentLabels, "gnses.gns.tsm.tanzu.vmware.com")
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+		return nil, fmt.Errorf("listing optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com children from the server: %w", err)
 	}
-	opts.Limit = 0
-	list, err := c.baseClient.OptionalparentpathparamTsmV1().OptionalParentPathParams().List(ctx, opts)
-	if err != nil {
-		return nil, fmt.Errorf("%w: listing optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	// Each page is a quorum read (no resourceVersion): a cached read could miss a child created a
+	// moment ago, which is the false "not found" this fallback exists to avoid.
+	opts.Limit = childListPageSize
+	var items []baseoptionalparentpathparamtsmtanzuvmwarecomv1.OptionalParentPathParam
+	for {
+		list, err := c.baseClient.OptionalparentpathparamTsmV1().OptionalParentPathParams().List(ctx, opts)
+		if err != nil {
+			return nil, fmt.Errorf("%w: listing optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+		}
+		items = append(items, list.Items...)
+		if list.Continue == "" {
+			return items, nil
+		}
+		opts.Continue = list.Continue
 	}
-	return list.Items, nil
 }
 
 // childNamesGnsGnsTestOptionalParentPathParamChild returns the hashed names of the TestOptionalParentPathParamChild children
@@ -7020,8 +7275,8 @@ func (c *Clientset) serverChildrenGnsGnsTestOptionalParentPathParamChild(ctx con
 // informer has synced they come from the parent/child cache; until then the cache may be missing
 // children, so the server is asked instead.
 func (c *Clientset) childNamesGnsGnsTestOptionalParentPathParamChild(ctx context.Context,
-	hashedName string, parentLabels map[string]string) ([]string, error) {
-	if !cacheCold("optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com") {
+	hashedName string, parentLabels map[string]string, destructive bool) ([]string, error) {
+	if !cacheStale("optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com", destructive) {
 		return GetChildren("gnses.gns.tsm.tanzu.vmware.com", hashedName, "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com"), nil
 	}
 	logger.Debugf("[childNames] optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
@@ -7672,18 +7927,35 @@ func (group *GnsTsmV1) ListGnses(ctx context.Context,
 	opts metav1.ListOptions) (result []*GnsGns, err error) {
 	key := "gnses.gns.tsm.tanzu.vmware.com"
 	// Served from the cache only once it has synced; before that it would be empty or partial,
-	// so the server answers (honouring opts). The cache is not consulted for opts either way.
-	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
-		items := s.(subscription).informer.GetStore().List()
-		result = make([]*GnsGns, len(items))
-		for k, v := range items {
-			item, _ := v.(*basegnstsmtanzuvmwarecomv1.Gns)
-			result[k] = &GnsGns{
-				client: group.client,
-				Gns:    item,
+	// so the server answers. Either way the result is the same: the cache applies the label
+	// selector; field selectors and continue tokens, which it cannot answer, always go to the
+	// server; and a cold subscribed type drops Limit so it returns everything, as the cache does.
+	s, subscribed := subscriptionMap.Load(key)
+	cacheable := subscribed && opts.FieldSelector == "" && opts.Continue == ""
+	if cacheable && s.(subscription).hasSynced() {
+		selector := k8slabels.Everything()
+		if opts.LabelSelector != "" {
+			var parseErr error
+			if selector, parseErr = k8slabels.Parse(opts.LabelSelector); parseErr != nil {
+				return nil, parseErr
 			}
 		}
+		items := s.(subscription).informer.GetStore().List()
+		result = make([]*GnsGns, 0, len(items))
+		for _, v := range items {
+			item, _ := v.(*basegnstsmtanzuvmwarecomv1.Gns)
+			if !selector.Matches(k8slabels.Set(item.Labels)) {
+				continue
+			}
+			result = append(result, &GnsGns{
+				client: group.client,
+				Gns:    item,
+			})
+		}
 	} else {
+		if cacheable {
+			opts.Limit = 0
+		}
 		list, err := group.client.baseClient.GnsTsmV1().
 			Gnses().List(ctx, opts)
 		if err != nil {
@@ -7802,7 +8074,7 @@ func (n *GnsGnsGnsServiceGroups) Next(ctx context.Context) (*ServicegroupSvcGrou
 func (obj *GnsGns) GetAllGnsServiceGroupsIter(ctx context.Context) (
 	result GnsGnsGnsServiceGroups) {
 	result.client = obj.client
-	names, err := obj.client.childNamesGnsGnsGnsServiceGroups(ctx, obj.Name, obj.GetLabels())
+	names, err := obj.client.childNamesGnsGnsGnsServiceGroups(ctx, obj.Name, obj.GetLabels(), false)
 	if err != nil {
 		result.err = err
 		return
@@ -7914,7 +8186,7 @@ func (obj *GnsGns) DeleteGnsServiceGroups(ctx context.Context, displayName strin
 	}
 	parentLabels["gnses.gns.tsm.tanzu.vmware.com"] = obj.DisplayName()
 	childHashName := helper.GetHashedName("svcgroups.servicegroup.tsm.tanzu.vmware.com", parentLabels, displayName)
-	cold := cacheCold("svcgroups.servicegroup.tsm.tanzu.vmware.com")
+	cold := cacheStale("svcgroups.servicegroup.tsm.tanzu.vmware.com", true)
 	if !cold && IsChildExists("gnses.gns.tsm.tanzu.vmware.com", obj.Name, "svcgroups.servicegroup.tsm.tanzu.vmware.com", childHashName) == false {
 		return NewChildNotFound(obj.DisplayName(), "Gns.Gns", "GnsServiceGroups", displayName)
 	}
@@ -7937,7 +8209,7 @@ func (obj *GnsGns) DeleteGnsServiceGroups(ctx context.Context, displayName strin
 // GetGnsAccessControlPolicy returns child of given type
 func (obj *GnsGns) GetGnsAccessControlPolicy(ctx context.Context) (
 	result *PolicypkgAccessControlPolicy, err error) {
-	children, err := obj.client.childNamesGnsGnsGnsAccessControlPolicy(ctx, obj.Name, obj.GetLabels())
+	children, err := obj.client.childNamesGnsGnsGnsAccessControlPolicy(ctx, obj.Name, obj.GetLabels(), false)
 	if err != nil {
 		return nil, err
 	}
@@ -7980,7 +8252,7 @@ func (obj *GnsGns) AddGnsAccessControlPolicy(ctx context.Context,
 // and parents names and deletes it.
 
 func (obj *GnsGns) DeleteGnsAccessControlPolicy(ctx context.Context) (err error) {
-	children, err := obj.client.childNamesGnsGnsGnsAccessControlPolicy(ctx, obj.Name, obj.GetLabels())
+	children, err := obj.client.childNamesGnsGnsGnsAccessControlPolicy(ctx, obj.Name, obj.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -8007,7 +8279,7 @@ func (obj *GnsGns) DeleteGnsAccessControlPolicy(ctx context.Context) (err error)
 // GetFooChild returns child of given type
 func (obj *GnsGns) GetFooChild(ctx context.Context) (
 	result *GnsBarChild, err error) {
-	children, err := obj.client.childNamesGnsGnsFooChild(ctx, obj.Name, obj.GetLabels())
+	children, err := obj.client.childNamesGnsGnsFooChild(ctx, obj.Name, obj.GetLabels(), false)
 	if err != nil {
 		return nil, err
 	}
@@ -8056,7 +8328,7 @@ func (obj *GnsGns) AddFooChild(ctx context.Context,
 // and parents names and deletes it.
 
 func (obj *GnsGns) DeleteFooChild(ctx context.Context) (err error) {
-	children, err := obj.client.childNamesGnsGnsFooChild(ctx, obj.Name, obj.GetLabels())
+	children, err := obj.client.childNamesGnsGnsFooChild(ctx, obj.Name, obj.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -8083,7 +8355,7 @@ func (obj *GnsGns) DeleteFooChild(ctx context.Context) (err error) {
 // GetIgnoreChild returns child of given type
 func (obj *GnsGns) GetIgnoreChild(ctx context.Context) (
 	result *GnsIgnoreChild, err error) {
-	children, err := obj.client.childNamesGnsGnsIgnoreChild(ctx, obj.Name, obj.GetLabels())
+	children, err := obj.client.childNamesGnsGnsIgnoreChild(ctx, obj.Name, obj.GetLabels(), false)
 	if err != nil {
 		return nil, err
 	}
@@ -8126,7 +8398,7 @@ func (obj *GnsGns) AddIgnoreChild(ctx context.Context,
 // and parents names and deletes it.
 
 func (obj *GnsGns) DeleteIgnoreChild(ctx context.Context) (err error) {
-	children, err := obj.client.childNamesGnsGnsIgnoreChild(ctx, obj.Name, obj.GetLabels())
+	children, err := obj.client.childNamesGnsGnsIgnoreChild(ctx, obj.Name, obj.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -8153,7 +8425,7 @@ func (obj *GnsGns) DeleteIgnoreChild(ctx context.Context) (err error) {
 // GetFoo returns child of given type
 func (obj *GnsGns) GetFoo(ctx context.Context) (
 	result *GnsFoo, err error) {
-	children, err := obj.client.childNamesGnsGnsFoo(ctx, obj.Name, obj.GetLabels())
+	children, err := obj.client.childNamesGnsGnsFoo(ctx, obj.Name, obj.GetLabels(), false)
 	if err != nil {
 		return nil, err
 	}
@@ -8196,7 +8468,7 @@ func (obj *GnsGns) AddFoo(ctx context.Context,
 // and parents names and deletes it.
 
 func (obj *GnsGns) DeleteFoo(ctx context.Context) (err error) {
-	children, err := obj.client.childNamesGnsGnsFoo(ctx, obj.Name, obj.GetLabels())
+	children, err := obj.client.childNamesGnsGnsFoo(ctx, obj.Name, obj.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -8257,7 +8529,7 @@ func (n *GnsGnsTestOptionalParentPathParamChild) Next(ctx context.Context) (*Opt
 func (obj *GnsGns) GetAllTestOptionalParentPathParamChildIter(ctx context.Context) (
 	result GnsGnsTestOptionalParentPathParamChild) {
 	result.client = obj.client
-	names, err := obj.client.childNamesGnsGnsTestOptionalParentPathParamChild(ctx, obj.Name, obj.GetLabels())
+	names, err := obj.client.childNamesGnsGnsTestOptionalParentPathParamChild(ctx, obj.Name, obj.GetLabels(), false)
 	if err != nil {
 		result.err = err
 		return
@@ -8369,7 +8641,7 @@ func (obj *GnsGns) DeleteTestOptionalParentPathParamChild(ctx context.Context, d
 	}
 	parentLabels["gnses.gns.tsm.tanzu.vmware.com"] = obj.DisplayName()
 	childHashName := helper.GetHashedName("optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com", parentLabels, displayName)
-	cold := cacheCold("optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com")
+	cold := cacheStale("optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com", true)
 	if !cold && IsChildExists("gnses.gns.tsm.tanzu.vmware.com", obj.Name, "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com", childHashName) == false {
 		return NewChildNotFound(obj.DisplayName(), "Gns.Gns", "TestOptionalParentPathParamChild", displayName)
 	}
@@ -8491,7 +8763,12 @@ func (c *gnsGnsTsmV1Chainer) link(key string, informer cache.SharedIndexInformer
 	}
 
 	if err != nil {
-		logger.Errorf("[link] registering the cache handler for gnses.gns.tsm.tanzu.vmware.com failed: %v", err)
+		// Registration only fails on an informer that has already stopped. Drop the subscription so
+		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		logger.Errorf("[link] registering the cache handler for gnses.gns.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
+		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
+			close(sub.(subscription).stop)
+		}
 		return
 	}
 	setSyncRegistration(key, reg)
@@ -9530,18 +9807,35 @@ func (group *GnsTsmV1) ListBarChilds(ctx context.Context,
 	opts metav1.ListOptions) (result []*GnsBarChild, err error) {
 	key := "barchilds.gns.tsm.tanzu.vmware.com"
 	// Served from the cache only once it has synced; before that it would be empty or partial,
-	// so the server answers (honouring opts). The cache is not consulted for opts either way.
-	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
-		items := s.(subscription).informer.GetStore().List()
-		result = make([]*GnsBarChild, len(items))
-		for k, v := range items {
-			item, _ := v.(*basegnstsmtanzuvmwarecomv1.BarChild)
-			result[k] = &GnsBarChild{
-				client:   group.client,
-				BarChild: item,
+	// so the server answers. Either way the result is the same: the cache applies the label
+	// selector; field selectors and continue tokens, which it cannot answer, always go to the
+	// server; and a cold subscribed type drops Limit so it returns everything, as the cache does.
+	s, subscribed := subscriptionMap.Load(key)
+	cacheable := subscribed && opts.FieldSelector == "" && opts.Continue == ""
+	if cacheable && s.(subscription).hasSynced() {
+		selector := k8slabels.Everything()
+		if opts.LabelSelector != "" {
+			var parseErr error
+			if selector, parseErr = k8slabels.Parse(opts.LabelSelector); parseErr != nil {
+				return nil, parseErr
 			}
 		}
+		items := s.(subscription).informer.GetStore().List()
+		result = make([]*GnsBarChild, 0, len(items))
+		for _, v := range items {
+			item, _ := v.(*basegnstsmtanzuvmwarecomv1.BarChild)
+			if !selector.Matches(k8slabels.Set(item.Labels)) {
+				continue
+			}
+			result = append(result, &GnsBarChild{
+				client:   group.client,
+				BarChild: item,
+			})
+		}
 	} else {
+		if cacheable {
+			opts.Limit = 0
+		}
 		list, err := group.client.baseClient.GnsTsmV1().
 			BarChilds().List(ctx, opts)
 		if err != nil {
@@ -9631,7 +9925,12 @@ func (c *barchildGnsTsmV1Chainer) link(key string, informer cache.SharedIndexInf
 	}
 
 	if err != nil {
-		logger.Errorf("[link] registering the cache handler for barchilds.gns.tsm.tanzu.vmware.com failed: %v", err)
+		// Registration only fails on an informer that has already stopped. Drop the subscription so
+		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		logger.Errorf("[link] registering the cache handler for barchilds.gns.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
+		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
+			close(sub.(subscription).stop)
+		}
 		return
 	}
 	setSyncRegistration(key, reg)
@@ -10332,18 +10631,35 @@ func (group *GnsTsmV1) ListIgnoreChilds(ctx context.Context,
 	opts metav1.ListOptions) (result []*GnsIgnoreChild, err error) {
 	key := "ignorechilds.gns.tsm.tanzu.vmware.com"
 	// Served from the cache only once it has synced; before that it would be empty or partial,
-	// so the server answers (honouring opts). The cache is not consulted for opts either way.
-	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
-		items := s.(subscription).informer.GetStore().List()
-		result = make([]*GnsIgnoreChild, len(items))
-		for k, v := range items {
-			item, _ := v.(*basegnstsmtanzuvmwarecomv1.IgnoreChild)
-			result[k] = &GnsIgnoreChild{
-				client:      group.client,
-				IgnoreChild: item,
+	// so the server answers. Either way the result is the same: the cache applies the label
+	// selector; field selectors and continue tokens, which it cannot answer, always go to the
+	// server; and a cold subscribed type drops Limit so it returns everything, as the cache does.
+	s, subscribed := subscriptionMap.Load(key)
+	cacheable := subscribed && opts.FieldSelector == "" && opts.Continue == ""
+	if cacheable && s.(subscription).hasSynced() {
+		selector := k8slabels.Everything()
+		if opts.LabelSelector != "" {
+			var parseErr error
+			if selector, parseErr = k8slabels.Parse(opts.LabelSelector); parseErr != nil {
+				return nil, parseErr
 			}
 		}
+		items := s.(subscription).informer.GetStore().List()
+		result = make([]*GnsIgnoreChild, 0, len(items))
+		for _, v := range items {
+			item, _ := v.(*basegnstsmtanzuvmwarecomv1.IgnoreChild)
+			if !selector.Matches(k8slabels.Set(item.Labels)) {
+				continue
+			}
+			result = append(result, &GnsIgnoreChild{
+				client:      group.client,
+				IgnoreChild: item,
+			})
+		}
 	} else {
+		if cacheable {
+			opts.Limit = 0
+		}
 		list, err := group.client.baseClient.GnsTsmV1().
 			IgnoreChilds().List(ctx, opts)
 		if err != nil {
@@ -10433,7 +10749,12 @@ func (c *ignorechildGnsTsmV1Chainer) link(key string, informer cache.SharedIndex
 	}
 
 	if err != nil {
-		logger.Errorf("[link] registering the cache handler for ignorechilds.gns.tsm.tanzu.vmware.com failed: %v", err)
+		// Registration only fails on an informer that has already stopped. Drop the subscription so
+		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		logger.Errorf("[link] registering the cache handler for ignorechilds.gns.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
+		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
+			close(sub.(subscription).stop)
+		}
 		return
 	}
 	setSyncRegistration(key, reg)
@@ -11120,18 +11441,35 @@ func (group *GnsTsmV1) ListDnses(ctx context.Context,
 	opts metav1.ListOptions) (result []*GnsDns, err error) {
 	key := "dnses.gns.tsm.tanzu.vmware.com"
 	// Served from the cache only once it has synced; before that it would be empty or partial,
-	// so the server answers (honouring opts). The cache is not consulted for opts either way.
-	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
-		items := s.(subscription).informer.GetStore().List()
-		result = make([]*GnsDns, len(items))
-		for k, v := range items {
-			item, _ := v.(*basegnstsmtanzuvmwarecomv1.Dns)
-			result[k] = &GnsDns{
-				client: group.client,
-				Dns:    item,
+	// so the server answers. Either way the result is the same: the cache applies the label
+	// selector; field selectors and continue tokens, which it cannot answer, always go to the
+	// server; and a cold subscribed type drops Limit so it returns everything, as the cache does.
+	s, subscribed := subscriptionMap.Load(key)
+	cacheable := subscribed && opts.FieldSelector == "" && opts.Continue == ""
+	if cacheable && s.(subscription).hasSynced() {
+		selector := k8slabels.Everything()
+		if opts.LabelSelector != "" {
+			var parseErr error
+			if selector, parseErr = k8slabels.Parse(opts.LabelSelector); parseErr != nil {
+				return nil, parseErr
 			}
 		}
+		items := s.(subscription).informer.GetStore().List()
+		result = make([]*GnsDns, 0, len(items))
+		for _, v := range items {
+			item, _ := v.(*basegnstsmtanzuvmwarecomv1.Dns)
+			if !selector.Matches(k8slabels.Set(item.Labels)) {
+				continue
+			}
+			result = append(result, &GnsDns{
+				client: group.client,
+				Dns:    item,
+			})
+		}
 	} else {
+		if cacheable {
+			opts.Limit = 0
+		}
 		list, err := group.client.baseClient.GnsTsmV1().
 			Dnses().List(ctx, opts)
 		if err != nil {
@@ -11221,7 +11559,12 @@ func (c *dnsGnsTsmV1Chainer) link(key string, informer cache.SharedIndexInformer
 	}
 
 	if err != nil {
-		logger.Errorf("[link] registering the cache handler for dnses.gns.tsm.tanzu.vmware.com failed: %v", err)
+		// Registration only fails on an informer that has already stopped. Drop the subscription so
+		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		logger.Errorf("[link] registering the cache handler for dnses.gns.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
+		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
+			close(sub.(subscription).stop)
+		}
 		return
 	}
 	setSyncRegistration(key, reg)
@@ -11899,18 +12242,35 @@ func (group *OptionalparentpathparamTsmV1) ListOptionalParentPathParams(ctx cont
 	opts metav1.ListOptions) (result []*OptionalparentpathparamOptionalParentPathParam, err error) {
 	key := "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com"
 	// Served from the cache only once it has synced; before that it would be empty or partial,
-	// so the server answers (honouring opts). The cache is not consulted for opts either way.
-	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
-		items := s.(subscription).informer.GetStore().List()
-		result = make([]*OptionalparentpathparamOptionalParentPathParam, len(items))
-		for k, v := range items {
-			item, _ := v.(*baseoptionalparentpathparamtsmtanzuvmwarecomv1.OptionalParentPathParam)
-			result[k] = &OptionalparentpathparamOptionalParentPathParam{
-				client:                  group.client,
-				OptionalParentPathParam: item,
+	// so the server answers. Either way the result is the same: the cache applies the label
+	// selector; field selectors and continue tokens, which it cannot answer, always go to the
+	// server; and a cold subscribed type drops Limit so it returns everything, as the cache does.
+	s, subscribed := subscriptionMap.Load(key)
+	cacheable := subscribed && opts.FieldSelector == "" && opts.Continue == ""
+	if cacheable && s.(subscription).hasSynced() {
+		selector := k8slabels.Everything()
+		if opts.LabelSelector != "" {
+			var parseErr error
+			if selector, parseErr = k8slabels.Parse(opts.LabelSelector); parseErr != nil {
+				return nil, parseErr
 			}
 		}
+		items := s.(subscription).informer.GetStore().List()
+		result = make([]*OptionalparentpathparamOptionalParentPathParam, 0, len(items))
+		for _, v := range items {
+			item, _ := v.(*baseoptionalparentpathparamtsmtanzuvmwarecomv1.OptionalParentPathParam)
+			if !selector.Matches(k8slabels.Set(item.Labels)) {
+				continue
+			}
+			result = append(result, &OptionalparentpathparamOptionalParentPathParam{
+				client:                  group.client,
+				OptionalParentPathParam: item,
+			})
+		}
 	} else {
+		if cacheable {
+			opts.Limit = 0
+		}
 		list, err := group.client.baseClient.OptionalparentpathparamTsmV1().
 			OptionalParentPathParams().List(ctx, opts)
 		if err != nil {
@@ -12000,7 +12360,12 @@ func (c *optionalparentpathparamOptionalparentpathparamTsmV1Chainer) link(key st
 	}
 
 	if err != nil {
-		logger.Errorf("[link] registering the cache handler for optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com failed: %v", err)
+		// Registration only fails on an informer that has already stopped. Drop the subscription so
+		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		logger.Errorf("[link] registering the cache handler for optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
+		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
+			close(sub.(subscription).stop)
+		}
 		return
 	}
 	setSyncRegistration(key, reg)
@@ -12743,18 +13108,35 @@ func (group *ServicegroupTsmV1) ListSvcGroups(ctx context.Context,
 	opts metav1.ListOptions) (result []*ServicegroupSvcGroup, err error) {
 	key := "svcgroups.servicegroup.tsm.tanzu.vmware.com"
 	// Served from the cache only once it has synced; before that it would be empty or partial,
-	// so the server answers (honouring opts). The cache is not consulted for opts either way.
-	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
-		items := s.(subscription).informer.GetStore().List()
-		result = make([]*ServicegroupSvcGroup, len(items))
-		for k, v := range items {
-			item, _ := v.(*baseservicegrouptsmtanzuvmwarecomv1.SvcGroup)
-			result[k] = &ServicegroupSvcGroup{
-				client:   group.client,
-				SvcGroup: item,
+	// so the server answers. Either way the result is the same: the cache applies the label
+	// selector; field selectors and continue tokens, which it cannot answer, always go to the
+	// server; and a cold subscribed type drops Limit so it returns everything, as the cache does.
+	s, subscribed := subscriptionMap.Load(key)
+	cacheable := subscribed && opts.FieldSelector == "" && opts.Continue == ""
+	if cacheable && s.(subscription).hasSynced() {
+		selector := k8slabels.Everything()
+		if opts.LabelSelector != "" {
+			var parseErr error
+			if selector, parseErr = k8slabels.Parse(opts.LabelSelector); parseErr != nil {
+				return nil, parseErr
 			}
 		}
+		items := s.(subscription).informer.GetStore().List()
+		result = make([]*ServicegroupSvcGroup, 0, len(items))
+		for _, v := range items {
+			item, _ := v.(*baseservicegrouptsmtanzuvmwarecomv1.SvcGroup)
+			if !selector.Matches(k8slabels.Set(item.Labels)) {
+				continue
+			}
+			result = append(result, &ServicegroupSvcGroup{
+				client:   group.client,
+				SvcGroup: item,
+			})
+		}
 	} else {
+		if cacheable {
+			opts.Limit = 0
+		}
 		list, err := group.client.baseClient.ServicegroupTsmV1().
 			SvcGroups().List(ctx, opts)
 		if err != nil {
@@ -12844,7 +13226,12 @@ func (c *svcgroupServicegroupTsmV1Chainer) link(key string, informer cache.Share
 	}
 
 	if err != nil {
-		logger.Errorf("[link] registering the cache handler for svcgroups.servicegroup.tsm.tanzu.vmware.com failed: %v", err)
+		// Registration only fails on an informer that has already stopped. Drop the subscription so
+		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		logger.Errorf("[link] registering the cache handler for svcgroups.servicegroup.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
+		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
+			close(sub.(subscription).stop)
+		}
 		return
 	}
 	setSyncRegistration(key, reg)
@@ -13608,18 +13995,35 @@ func (group *ServicegroupTsmV1) ListSvcGroupLinkInfos(ctx context.Context,
 	opts metav1.ListOptions) (result []*ServicegroupSvcGroupLinkInfo, err error) {
 	key := "svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com"
 	// Served from the cache only once it has synced; before that it would be empty or partial,
-	// so the server answers (honouring opts). The cache is not consulted for opts either way.
-	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
-		items := s.(subscription).informer.GetStore().List()
-		result = make([]*ServicegroupSvcGroupLinkInfo, len(items))
-		for k, v := range items {
-			item, _ := v.(*baseservicegrouptsmtanzuvmwarecomv1.SvcGroupLinkInfo)
-			result[k] = &ServicegroupSvcGroupLinkInfo{
-				client:           group.client,
-				SvcGroupLinkInfo: item,
+	// so the server answers. Either way the result is the same: the cache applies the label
+	// selector; field selectors and continue tokens, which it cannot answer, always go to the
+	// server; and a cold subscribed type drops Limit so it returns everything, as the cache does.
+	s, subscribed := subscriptionMap.Load(key)
+	cacheable := subscribed && opts.FieldSelector == "" && opts.Continue == ""
+	if cacheable && s.(subscription).hasSynced() {
+		selector := k8slabels.Everything()
+		if opts.LabelSelector != "" {
+			var parseErr error
+			if selector, parseErr = k8slabels.Parse(opts.LabelSelector); parseErr != nil {
+				return nil, parseErr
 			}
 		}
+		items := s.(subscription).informer.GetStore().List()
+		result = make([]*ServicegroupSvcGroupLinkInfo, 0, len(items))
+		for _, v := range items {
+			item, _ := v.(*baseservicegrouptsmtanzuvmwarecomv1.SvcGroupLinkInfo)
+			if !selector.Matches(k8slabels.Set(item.Labels)) {
+				continue
+			}
+			result = append(result, &ServicegroupSvcGroupLinkInfo{
+				client:           group.client,
+				SvcGroupLinkInfo: item,
+			})
+		}
 	} else {
+		if cacheable {
+			opts.Limit = 0
+		}
 		list, err := group.client.baseClient.ServicegroupTsmV1().
 			SvcGroupLinkInfos().List(ctx, opts)
 		if err != nil {
@@ -13709,7 +14113,12 @@ func (c *svcgrouplinkinfoServicegroupTsmV1Chainer) link(key string, informer cac
 	}
 
 	if err != nil {
-		logger.Errorf("[link] registering the cache handler for svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com failed: %v", err)
+		// Registration only fails on an informer that has already stopped. Drop the subscription so
+		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		logger.Errorf("[link] registering the cache handler for svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
+		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
+			close(sub.(subscription).stop)
+		}
 		return
 	}
 	setSyncRegistration(key, reg)
@@ -14149,7 +14558,7 @@ func (group *PolicypkgTsmV1) DeleteAccessControlPolicyByName(ctx context.Context
 		return fmt.Errorf("cannot be deleted as %s exists", blocker)
 	}
 
-	PolicyConfigsChildren, err := group.client.childNamesPolicypkgAccessControlPolicyPolicyConfigs(ctx, hashedName, result.GetLabels())
+	PolicyConfigsChildren, err := group.client.childNamesPolicypkgAccessControlPolicyPolicyConfigs(ctx, hashedName, result.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -14219,21 +14628,31 @@ func (group *PolicypkgTsmV1) DeleteAccessControlPolicyByName(ctx context.Context
 
 // serverChildrenPolicypkgAccessControlPolicyPolicyConfigs lists the PolicyConfigs children of a
 // PolicypkgAccessControlPolicy (whose labels are parentLabels) from the server, bypassing the cache. It
-// is the answer while the acpconfigs.policypkg.tsm.tanzu.vmware.com informer has not finished its initial list, when the
-// parent/child cache may be missing children. A failure wraps ErrCacheNotSynced: the caller
-// cannot tell whether children exist, and must not assume they do not.
+// is the answer while the acpconfigs.policypkg.tsm.tanzu.vmware.com informer has not finished its initial list (or, for
+// destructive callers, was never started), when the parent/child cache may be missing children. A
+// failed list wraps ErrCacheNotSynced: the caller cannot tell whether children exist, and must not
+// assume they do not.
 func (c *Clientset) serverChildrenPolicypkgAccessControlPolicyPolicyConfigs(ctx context.Context,
 	parentLabels map[string]string) ([]basepolicypkgtsmtanzuvmwarecomv1.ACPConfig, error) {
 	opts, err := childListOptions(parentLabels, "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com")
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrCacheNotSynced, err)
+		return nil, fmt.Errorf("listing acpconfigs.policypkg.tsm.tanzu.vmware.com children from the server: %w", err)
 	}
-	opts.Limit = 0
-	list, err := c.baseClient.PolicypkgTsmV1().ACPConfigs().List(ctx, opts)
-	if err != nil {
-		return nil, fmt.Errorf("%w: listing acpconfigs.policypkg.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+	// Each page is a quorum read (no resourceVersion): a cached read could miss a child created a
+	// moment ago, which is the false "not found" this fallback exists to avoid.
+	opts.Limit = childListPageSize
+	var items []basepolicypkgtsmtanzuvmwarecomv1.ACPConfig
+	for {
+		list, err := c.baseClient.PolicypkgTsmV1().ACPConfigs().List(ctx, opts)
+		if err != nil {
+			return nil, fmt.Errorf("%w: listing acpconfigs.policypkg.tsm.tanzu.vmware.com children from the server: %w", ErrCacheNotSynced, err)
+		}
+		items = append(items, list.Items...)
+		if list.Continue == "" {
+			return items, nil
+		}
+		opts.Continue = list.Continue
 	}
-	return list.Items, nil
 }
 
 // childNamesPolicypkgAccessControlPolicyPolicyConfigs returns the hashed names of the PolicyConfigs children
@@ -14241,8 +14660,8 @@ func (c *Clientset) serverChildrenPolicypkgAccessControlPolicyPolicyConfigs(ctx 
 // informer has synced they come from the parent/child cache; until then the cache may be missing
 // children, so the server is asked instead.
 func (c *Clientset) childNamesPolicypkgAccessControlPolicyPolicyConfigs(ctx context.Context,
-	hashedName string, parentLabels map[string]string) ([]string, error) {
-	if !cacheCold("acpconfigs.policypkg.tsm.tanzu.vmware.com") {
+	hashedName string, parentLabels map[string]string, destructive bool) ([]string, error) {
+	if !cacheStale("acpconfigs.policypkg.tsm.tanzu.vmware.com", destructive) {
 		return GetChildren("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", hashedName, "acpconfigs.policypkg.tsm.tanzu.vmware.com"), nil
 	}
 	logger.Debugf("[childNames] acpconfigs.policypkg.tsm.tanzu.vmware.com cache not synced; listing children of %s from the server", hashedName)
@@ -14441,18 +14860,35 @@ func (group *PolicypkgTsmV1) ListAccessControlPolicies(ctx context.Context,
 	opts metav1.ListOptions) (result []*PolicypkgAccessControlPolicy, err error) {
 	key := "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com"
 	// Served from the cache only once it has synced; before that it would be empty or partial,
-	// so the server answers (honouring opts). The cache is not consulted for opts either way.
-	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
-		items := s.(subscription).informer.GetStore().List()
-		result = make([]*PolicypkgAccessControlPolicy, len(items))
-		for k, v := range items {
-			item, _ := v.(*basepolicypkgtsmtanzuvmwarecomv1.AccessControlPolicy)
-			result[k] = &PolicypkgAccessControlPolicy{
-				client:              group.client,
-				AccessControlPolicy: item,
+	// so the server answers. Either way the result is the same: the cache applies the label
+	// selector; field selectors and continue tokens, which it cannot answer, always go to the
+	// server; and a cold subscribed type drops Limit so it returns everything, as the cache does.
+	s, subscribed := subscriptionMap.Load(key)
+	cacheable := subscribed && opts.FieldSelector == "" && opts.Continue == ""
+	if cacheable && s.(subscription).hasSynced() {
+		selector := k8slabels.Everything()
+		if opts.LabelSelector != "" {
+			var parseErr error
+			if selector, parseErr = k8slabels.Parse(opts.LabelSelector); parseErr != nil {
+				return nil, parseErr
 			}
 		}
+		items := s.(subscription).informer.GetStore().List()
+		result = make([]*PolicypkgAccessControlPolicy, 0, len(items))
+		for _, v := range items {
+			item, _ := v.(*basepolicypkgtsmtanzuvmwarecomv1.AccessControlPolicy)
+			if !selector.Matches(k8slabels.Set(item.Labels)) {
+				continue
+			}
+			result = append(result, &PolicypkgAccessControlPolicy{
+				client:              group.client,
+				AccessControlPolicy: item,
+			})
+		}
 	} else {
+		if cacheable {
+			opts.Limit = 0
+		}
 		list, err := group.client.baseClient.PolicypkgTsmV1().
 			AccessControlPolicies().List(ctx, opts)
 		if err != nil {
@@ -14538,7 +14974,7 @@ func (n *PolicypkgAccessControlPolicyPolicyConfigs) Next(ctx context.Context) (*
 func (obj *PolicypkgAccessControlPolicy) GetAllPolicyConfigsIter(ctx context.Context) (
 	result PolicypkgAccessControlPolicyPolicyConfigs) {
 	result.client = obj.client
-	names, err := obj.client.childNamesPolicypkgAccessControlPolicyPolicyConfigs(ctx, obj.Name, obj.GetLabels())
+	names, err := obj.client.childNamesPolicypkgAccessControlPolicyPolicyConfigs(ctx, obj.Name, obj.GetLabels(), false)
 	if err != nil {
 		result.err = err
 		return
@@ -14650,7 +15086,7 @@ func (obj *PolicypkgAccessControlPolicy) DeletePolicyConfigs(ctx context.Context
 	}
 	parentLabels["accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com"] = obj.DisplayName()
 	childHashName := helper.GetHashedName("acpconfigs.policypkg.tsm.tanzu.vmware.com", parentLabels, displayName)
-	cold := cacheCold("acpconfigs.policypkg.tsm.tanzu.vmware.com")
+	cold := cacheStale("acpconfigs.policypkg.tsm.tanzu.vmware.com", true)
 	if !cold && IsChildExists("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", obj.Name, "acpconfigs.policypkg.tsm.tanzu.vmware.com", childHashName) == false {
 		return NewChildNotFound(obj.DisplayName(), "Policypkg.AccessControlPolicy", "PolicyConfigs", displayName)
 	}
@@ -14711,7 +15147,12 @@ func (c *accesscontrolpolicyPolicypkgTsmV1Chainer) link(key string, informer cac
 	}
 
 	if err != nil {
-		logger.Errorf("[link] registering the cache handler for accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com failed: %v", err)
+		// Registration only fails on an informer that has already stopped. Drop the subscription so
+		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		logger.Errorf("[link] registering the cache handler for accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
+		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
+			close(sub.(subscription).stop)
+		}
 		return
 	}
 	setSyncRegistration(key, reg)
@@ -15642,18 +16083,35 @@ func (group *PolicypkgTsmV1) ListACPConfigs(ctx context.Context,
 	opts metav1.ListOptions) (result []*PolicypkgACPConfig, err error) {
 	key := "acpconfigs.policypkg.tsm.tanzu.vmware.com"
 	// Served from the cache only once it has synced; before that it would be empty or partial,
-	// so the server answers (honouring opts). The cache is not consulted for opts either way.
-	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
-		items := s.(subscription).informer.GetStore().List()
-		result = make([]*PolicypkgACPConfig, len(items))
-		for k, v := range items {
-			item, _ := v.(*basepolicypkgtsmtanzuvmwarecomv1.ACPConfig)
-			result[k] = &PolicypkgACPConfig{
-				client:    group.client,
-				ACPConfig: item,
+	// so the server answers. Either way the result is the same: the cache applies the label
+	// selector; field selectors and continue tokens, which it cannot answer, always go to the
+	// server; and a cold subscribed type drops Limit so it returns everything, as the cache does.
+	s, subscribed := subscriptionMap.Load(key)
+	cacheable := subscribed && opts.FieldSelector == "" && opts.Continue == ""
+	if cacheable && s.(subscription).hasSynced() {
+		selector := k8slabels.Everything()
+		if opts.LabelSelector != "" {
+			var parseErr error
+			if selector, parseErr = k8slabels.Parse(opts.LabelSelector); parseErr != nil {
+				return nil, parseErr
 			}
 		}
+		items := s.(subscription).informer.GetStore().List()
+		result = make([]*PolicypkgACPConfig, 0, len(items))
+		for _, v := range items {
+			item, _ := v.(*basepolicypkgtsmtanzuvmwarecomv1.ACPConfig)
+			if !selector.Matches(k8slabels.Set(item.Labels)) {
+				continue
+			}
+			result = append(result, &PolicypkgACPConfig{
+				client:    group.client,
+				ACPConfig: item,
+			})
+		}
 	} else {
+		if cacheable {
+			opts.Limit = 0
+		}
 		list, err := group.client.baseClient.PolicypkgTsmV1().
 			ACPConfigs().List(ctx, opts)
 		if err != nil {
@@ -15904,7 +16362,12 @@ func (c *acpconfigPolicypkgTsmV1Chainer) link(key string, informer cache.SharedI
 	}
 
 	if err != nil {
-		logger.Errorf("[link] registering the cache handler for acpconfigs.policypkg.tsm.tanzu.vmware.com failed: %v", err)
+		// Registration only fails on an informer that has already stopped. Drop the subscription so
+		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		logger.Errorf("[link] registering the cache handler for acpconfigs.policypkg.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
+		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
+			close(sub.(subscription).stop)
+		}
 		return
 	}
 	setSyncRegistration(key, reg)
@@ -16618,18 +17081,35 @@ func (group *PolicypkgTsmV1) ListVMpolicies(ctx context.Context,
 	opts metav1.ListOptions) (result []*PolicypkgVMpolicy, err error) {
 	key := "vmpolicies.policypkg.tsm.tanzu.vmware.com"
 	// Served from the cache only once it has synced; before that it would be empty or partial,
-	// so the server answers (honouring opts). The cache is not consulted for opts either way.
-	if s, ok := subscriptionMap.Load(key); ok && s.(subscription).hasSynced() {
-		items := s.(subscription).informer.GetStore().List()
-		result = make([]*PolicypkgVMpolicy, len(items))
-		for k, v := range items {
-			item, _ := v.(*basepolicypkgtsmtanzuvmwarecomv1.VMpolicy)
-			result[k] = &PolicypkgVMpolicy{
-				client:   group.client,
-				VMpolicy: item,
+	// so the server answers. Either way the result is the same: the cache applies the label
+	// selector; field selectors and continue tokens, which it cannot answer, always go to the
+	// server; and a cold subscribed type drops Limit so it returns everything, as the cache does.
+	s, subscribed := subscriptionMap.Load(key)
+	cacheable := subscribed && opts.FieldSelector == "" && opts.Continue == ""
+	if cacheable && s.(subscription).hasSynced() {
+		selector := k8slabels.Everything()
+		if opts.LabelSelector != "" {
+			var parseErr error
+			if selector, parseErr = k8slabels.Parse(opts.LabelSelector); parseErr != nil {
+				return nil, parseErr
 			}
 		}
+		items := s.(subscription).informer.GetStore().List()
+		result = make([]*PolicypkgVMpolicy, 0, len(items))
+		for _, v := range items {
+			item, _ := v.(*basepolicypkgtsmtanzuvmwarecomv1.VMpolicy)
+			if !selector.Matches(k8slabels.Set(item.Labels)) {
+				continue
+			}
+			result = append(result, &PolicypkgVMpolicy{
+				client:   group.client,
+				VMpolicy: item,
+			})
+		}
 	} else {
+		if cacheable {
+			opts.Limit = 0
+		}
 		list, err := group.client.baseClient.PolicypkgTsmV1().
 			VMpolicies().List(ctx, opts)
 		if err != nil {
@@ -16719,7 +17199,12 @@ func (c *vmpolicyPolicypkgTsmV1Chainer) link(key string, informer cache.SharedIn
 	}
 
 	if err != nil {
-		logger.Errorf("[link] registering the cache handler for vmpolicies.policypkg.tsm.tanzu.vmware.com failed: %v", err)
+		// Registration only fails on an informer that has already stopped. Drop the subscription so
+		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		logger.Errorf("[link] registering the cache handler for vmpolicies.policypkg.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
+		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
+			close(sub.(subscription).stop)
+		}
 		return
 	}
 	setSyncRegistration(key, reg)

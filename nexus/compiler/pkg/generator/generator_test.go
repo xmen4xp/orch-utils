@@ -286,7 +286,11 @@ var _ = Describe("Template renderers tests", func() {
 
 		It("should not serve a cold cache as if it were complete", func() {
 			// Until a type's informer has synced, lists go to the server...
-			Expect(funcBody("func (group *ConfigTsmV1) ListConfigs(")).To(ContainSubstring("ok && s.(subscription).hasSynced()"))
+			listConfigs := funcBody("func (group *ConfigTsmV1) ListConfigs(")
+			Expect(listConfigs).To(ContainSubstring("cacheable && s.(subscription).hasSynced()"))
+			// ...and the cache applies the label selector, so a list answers the same cold and warm.
+			Expect(listConfigs).To(ContainSubstring("k8slabels.Parse(opts.LabelSelector)"))
+			Expect(listConfigs).To(ContainSubstring(`opts.FieldSelector == ""`))
 
 			// ...a named child lookup does not trust a missing cache entry, and reports
 			// ChildNotFound only when the server agrees...
@@ -313,7 +317,12 @@ var _ = Describe("Template renderers tests", func() {
 				}
 				Expect(body).NotTo(ContainSubstring("GetChildren("))
 			}
-			Expect(funcBody("func (c *Clientset) childNamesConfigConfigGNS(")).To(ContainSubstring("if !cacheCold("))
+			Expect(funcBody("func (c *Clientset) childNamesConfigConfigGNS(")).To(ContainSubstring("if !cacheStale("))
+
+			// Destructive paths also treat a type that was never subscribed as stale, and the
+			// server fallback pages its lists.
+			Expect(funcBody("func (obj *ConfigConfig) DeleteFooExample(")).To(ContainSubstring(`cacheStale("footypeabcs.config.tsm.tanzu.vmware.com", true)`))
+			Expect(funcBody("func (c *Clientset) serverChildrenConfigConfigFooExample(")).To(ContainSubstring("childListPageSize"))
 		})
 	})
 
