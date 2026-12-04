@@ -205,6 +205,10 @@ var _ = Describe("Template renderers tests", func() {
 			Expect(src).To(ContainSubstring("func (group *GnsTsmV1) FinalizeDeleteGnsByName("))
 			gnsFinalize := funcBody(src, "FinalizeDeleteGnsByName")
 			Expect(gnsFinalize).To(ContainSubstring("nexusDeferredDeleteAnnotation"))
+			// An object that is already gone has nothing to finalize: return nil before any
+			// children are listed (they cannot be listed without its labels).
+			Expect(strings.Index(gnsFinalize, "errors.IsNotFound(getErr)")).To(BeNumerically(">=", 0))
+			Expect(strings.Index(gnsFinalize, "errors.IsNotFound(getErr)")).To(BeNumerically("<", strings.Index(gnsFinalize, "childNames")))
 			Expect(gnsFinalize).NotTo(ContainSubstring("FinalizeDeleteSvcGroupByName"))
 			// The trailing delete must be a raw, check-free call -- not a call back into
 			// DeleteGnsByName's own pre-check, which would run too late (after the finalizer
@@ -270,6 +274,14 @@ var _ = Describe("Template renderers tests", func() {
 			Expect(funcBody("func (c *Clientset) HasSynced() bool {")).To(ContainSubstring("return subscribed && synced"))
 			Expect(funcBody("func (c *Clientset) WaitForCacheSync(")).To(ContainSubstring("ErrCacheNotSynced"))
 			Expect(funcBody("func (c *configConfigTsmV1Chainer) HasSynced() bool {")).To(ContainSubstring("return ok && s.(subscription).hasSynced()"))
+		})
+
+		It("should drop only the failed informer's subscription when registering its handler fails", func() {
+			child := funcBody("func (c *configConfigTsmV1Chainer) link(")
+			Expect(child).To(ContainSubstring("subscriptionMap.CompareAndDelete(key, cur)"))
+			Expect(child).To(ContainSubstring("informer == informer"))
+			// The informer has already stopped, so its stop channel is already closed.
+			Expect(child).NotTo(ContainSubstring("close("))
 		})
 
 		It("should track the registration of every informer it starts", func() {

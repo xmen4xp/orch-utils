@@ -1401,11 +1401,13 @@ func (c *rootRootTsmV1Chainer) link(key string, informer cache.SharedIndexInform
 	reg, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{})
 
 	if err != nil {
-		// Registration only fails on an informer that has already stopped. Drop the subscription so
-		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		// Registration only fails on an informer that has already stopped, so whoever stopped it
+		// has closed (or is closing) its stop channel: do not close it again. Drop this informer's
+		// subscription, and only it (a newer one for the same type must survive), so the type reads
+		// as unsubscribed rather than as cold forever, and a later Subscribe retries.
 		logger.Errorf("[link] registering the cache handler for roots.root.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
-		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
-			close(sub.(subscription).stop)
+		if cur, ok := subscriptionMap.Load(key); ok && cur.(subscription).informer == informer {
+			subscriptionMap.CompareAndDelete(key, cur)
 		}
 		return
 	}
@@ -3326,11 +3328,13 @@ func (c *configConfigTsmV1Chainer) link(key string, informer cache.SharedIndexIn
 	}
 
 	if err != nil {
-		// Registration only fails on an informer that has already stopped. Drop the subscription so
-		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		// Registration only fails on an informer that has already stopped, so whoever stopped it
+		// has closed (or is closing) its stop channel: do not close it again. Drop this informer's
+		// subscription, and only it (a newer one for the same type must survive), so the type reads
+		// as unsubscribed rather than as cold forever, and a later Subscribe retries.
 		logger.Errorf("[link] registering the cache handler for configs.config.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
-		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
-			close(sub.(subscription).stop)
+		if cur, ok := subscriptionMap.Load(key); ok && cur.(subscription).informer == informer {
+			subscriptionMap.CompareAndDelete(key, cur)
 		}
 		return
 	}
@@ -4548,11 +4552,13 @@ func (c *footypeabcConfigTsmV1Chainer) link(key string, informer cache.SharedInd
 	}
 
 	if err != nil {
-		// Registration only fails on an informer that has already stopped. Drop the subscription so
-		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		// Registration only fails on an informer that has already stopped, so whoever stopped it
+		// has closed (or is closing) its stop channel: do not close it again. Drop this informer's
+		// subscription, and only it (a newer one for the same type must survive), so the type reads
+		// as unsubscribed rather than as cold forever, and a later Subscribe retries.
 		logger.Errorf("[link] registering the cache handler for footypeabcs.config.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
-		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
-			close(sub.(subscription).stop)
+		if cur, ok := subscriptionMap.Load(key); ok && cur.(subscription).informer == informer {
+			subscriptionMap.CompareAndDelete(key, cur)
 		}
 		return
 	}
@@ -5540,11 +5546,13 @@ func (c *domainConfigTsmV1Chainer) link(key string, informer cache.SharedIndexIn
 	}
 
 	if err != nil {
-		// Registration only fails on an informer that has already stopped. Drop the subscription so
-		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		// Registration only fails on an informer that has already stopped, so whoever stopped it
+		// has closed (or is closing) its stop channel: do not close it again. Drop this informer's
+		// subscription, and only it (a newer one for the same type must survive), so the type reads
+		// as unsubscribed rather than as cold forever, and a later Subscribe retries.
 		logger.Errorf("[link] registering the cache handler for domains.config.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
-		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
-			close(sub.(subscription).stop)
+		if cur, ok := subscriptionMap.Load(key); ok && cur.(subscription).informer == informer {
+			subscriptionMap.CompareAndDelete(key, cur)
 		}
 		return
 	}
@@ -6364,11 +6372,13 @@ func (c *fooGnsTsmV1Chainer) link(key string, informer cache.SharedIndexInformer
 	}
 
 	if err != nil {
-		// Registration only fails on an informer that has already stopped. Drop the subscription so
-		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		// Registration only fails on an informer that has already stopped, so whoever stopped it
+		// has closed (or is closing) its stop channel: do not close it again. Drop this informer's
+		// subscription, and only it (a newer one for the same type must survive), so the type reads
+		// as unsubscribed rather than as cold forever, and a later Subscribe retries.
 		logger.Errorf("[link] registering the cache handler for foos.gns.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
-		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
-			close(sub.(subscription).stop)
+		if cur, ok := subscriptionMap.Load(key); ok && cur.(subscription).informer == informer {
+			subscriptionMap.CompareAndDelete(key, cur)
 		}
 		return
 	}
@@ -6877,16 +6887,16 @@ func (group *GnsTsmV1) FinalizeDeleteGnsByName(ctx context.Context, hashedName s
 	result, getErr := group.client.baseClient.
 		GnsTsmV1().
 		Gnses().Get(ctx, hashedName, metav1.GetOptions{})
-	if getErr != nil && !errors.IsNotFound(getErr) {
+	if getErr != nil {
+		if errors.IsNotFound(getErr) {
+			// Already gone: finalizing is idempotent. Its children cannot be listed without its
+			// labels, so there is nothing more this call can do for them.
+			return nil
+		}
 		return getErr
 	}
 
-	var labels map[string]string
-	if getErr == nil {
-		labels = result.GetLabels()
-	}
-
-	GnsServiceGroupsChildren, err := group.client.childNamesGnsGnsGnsServiceGroups(ctx, hashedName, labels, true)
+	GnsServiceGroupsChildren, err := group.client.childNamesGnsGnsGnsServiceGroups(ctx, hashedName, result.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -6897,7 +6907,7 @@ func (group *GnsTsmV1) FinalizeDeleteGnsByName(ctx context.Context, hashedName s
 		RemoveChild("gnses.gns.tsm.tanzu.vmware.com", hashedName, "svcgroups.servicegroup.tsm.tanzu.vmware.com", child)
 	}
 
-	GnsAccessControlPolicyChildren, err := group.client.childNamesGnsGnsGnsAccessControlPolicy(ctx, hashedName, labels, true)
+	GnsAccessControlPolicyChildren, err := group.client.childNamesGnsGnsGnsAccessControlPolicy(ctx, hashedName, result.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -6908,7 +6918,7 @@ func (group *GnsTsmV1) FinalizeDeleteGnsByName(ctx context.Context, hashedName s
 		RemoveChild("gnses.gns.tsm.tanzu.vmware.com", hashedName, "accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com", child)
 	}
 
-	FooChildChildren, err := group.client.childNamesGnsGnsFooChild(ctx, hashedName, labels, true)
+	FooChildChildren, err := group.client.childNamesGnsGnsFooChild(ctx, hashedName, result.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -6919,7 +6929,7 @@ func (group *GnsTsmV1) FinalizeDeleteGnsByName(ctx context.Context, hashedName s
 		RemoveChild("gnses.gns.tsm.tanzu.vmware.com", hashedName, "barchilds.gns.tsm.tanzu.vmware.com", child)
 	}
 
-	IgnoreChildChildren, err := group.client.childNamesGnsGnsIgnoreChild(ctx, hashedName, labels, true)
+	IgnoreChildChildren, err := group.client.childNamesGnsGnsIgnoreChild(ctx, hashedName, result.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -6930,7 +6940,7 @@ func (group *GnsTsmV1) FinalizeDeleteGnsByName(ctx context.Context, hashedName s
 		RemoveChild("gnses.gns.tsm.tanzu.vmware.com", hashedName, "ignorechilds.gns.tsm.tanzu.vmware.com", child)
 	}
 
-	FooChildren, err := group.client.childNamesGnsGnsFoo(ctx, hashedName, labels, true)
+	FooChildren, err := group.client.childNamesGnsGnsFoo(ctx, hashedName, result.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -6941,7 +6951,7 @@ func (group *GnsTsmV1) FinalizeDeleteGnsByName(ctx context.Context, hashedName s
 		RemoveChild("gnses.gns.tsm.tanzu.vmware.com", hashedName, "foos.gns.tsm.tanzu.vmware.com", child)
 	}
 
-	TestOptionalParentPathParamChildChildren, err := group.client.childNamesGnsGnsTestOptionalParentPathParamChild(ctx, hashedName, labels, true)
+	TestOptionalParentPathParamChildChildren, err := group.client.childNamesGnsGnsTestOptionalParentPathParamChild(ctx, hashedName, result.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -6952,10 +6962,6 @@ func (group *GnsTsmV1) FinalizeDeleteGnsByName(ctx context.Context, hashedName s
 		RemoveChild("gnses.gns.tsm.tanzu.vmware.com", hashedName, "optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com", child)
 	}
 
-	if getErr != nil {
-		// The object is already gone.
-		return nil
-	}
 	var remainingFinalizers []string
 	for _, finalizer := range result.Finalizers {
 		if finalizer != nexusDeferredDeleteAnnotation {
@@ -8763,11 +8769,13 @@ func (c *gnsGnsTsmV1Chainer) link(key string, informer cache.SharedIndexInformer
 	}
 
 	if err != nil {
-		// Registration only fails on an informer that has already stopped. Drop the subscription so
-		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		// Registration only fails on an informer that has already stopped, so whoever stopped it
+		// has closed (or is closing) its stop channel: do not close it again. Drop this informer's
+		// subscription, and only it (a newer one for the same type must survive), so the type reads
+		// as unsubscribed rather than as cold forever, and a later Subscribe retries.
 		logger.Errorf("[link] registering the cache handler for gnses.gns.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
-		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
-			close(sub.(subscription).stop)
+		if cur, ok := subscriptionMap.Load(key); ok && cur.(subscription).informer == informer {
+			subscriptionMap.CompareAndDelete(key, cur)
 		}
 		return
 	}
@@ -9925,11 +9933,13 @@ func (c *barchildGnsTsmV1Chainer) link(key string, informer cache.SharedIndexInf
 	}
 
 	if err != nil {
-		// Registration only fails on an informer that has already stopped. Drop the subscription so
-		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		// Registration only fails on an informer that has already stopped, so whoever stopped it
+		// has closed (or is closing) its stop channel: do not close it again. Drop this informer's
+		// subscription, and only it (a newer one for the same type must survive), so the type reads
+		// as unsubscribed rather than as cold forever, and a later Subscribe retries.
 		logger.Errorf("[link] registering the cache handler for barchilds.gns.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
-		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
-			close(sub.(subscription).stop)
+		if cur, ok := subscriptionMap.Load(key); ok && cur.(subscription).informer == informer {
+			subscriptionMap.CompareAndDelete(key, cur)
 		}
 		return
 	}
@@ -10749,11 +10759,13 @@ func (c *ignorechildGnsTsmV1Chainer) link(key string, informer cache.SharedIndex
 	}
 
 	if err != nil {
-		// Registration only fails on an informer that has already stopped. Drop the subscription so
-		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		// Registration only fails on an informer that has already stopped, so whoever stopped it
+		// has closed (or is closing) its stop channel: do not close it again. Drop this informer's
+		// subscription, and only it (a newer one for the same type must survive), so the type reads
+		// as unsubscribed rather than as cold forever, and a later Subscribe retries.
 		logger.Errorf("[link] registering the cache handler for ignorechilds.gns.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
-		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
-			close(sub.(subscription).stop)
+		if cur, ok := subscriptionMap.Load(key); ok && cur.(subscription).informer == informer {
+			subscriptionMap.CompareAndDelete(key, cur)
 		}
 		return
 	}
@@ -11559,11 +11571,13 @@ func (c *dnsGnsTsmV1Chainer) link(key string, informer cache.SharedIndexInformer
 	}
 
 	if err != nil {
-		// Registration only fails on an informer that has already stopped. Drop the subscription so
-		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		// Registration only fails on an informer that has already stopped, so whoever stopped it
+		// has closed (or is closing) its stop channel: do not close it again. Drop this informer's
+		// subscription, and only it (a newer one for the same type must survive), so the type reads
+		// as unsubscribed rather than as cold forever, and a later Subscribe retries.
 		logger.Errorf("[link] registering the cache handler for dnses.gns.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
-		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
-			close(sub.(subscription).stop)
+		if cur, ok := subscriptionMap.Load(key); ok && cur.(subscription).informer == informer {
+			subscriptionMap.CompareAndDelete(key, cur)
 		}
 		return
 	}
@@ -12360,11 +12374,13 @@ func (c *optionalparentpathparamOptionalparentpathparamTsmV1Chainer) link(key st
 	}
 
 	if err != nil {
-		// Registration only fails on an informer that has already stopped. Drop the subscription so
-		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		// Registration only fails on an informer that has already stopped, so whoever stopped it
+		// has closed (or is closing) its stop channel: do not close it again. Drop this informer's
+		// subscription, and only it (a newer one for the same type must survive), so the type reads
+		// as unsubscribed rather than as cold forever, and a later Subscribe retries.
 		logger.Errorf("[link] registering the cache handler for optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
-		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
-			close(sub.(subscription).stop)
+		if cur, ok := subscriptionMap.Load(key); ok && cur.(subscription).informer == informer {
+			subscriptionMap.CompareAndDelete(key, cur)
 		}
 		return
 	}
@@ -13226,11 +13242,13 @@ func (c *svcgroupServicegroupTsmV1Chainer) link(key string, informer cache.Share
 	}
 
 	if err != nil {
-		// Registration only fails on an informer that has already stopped. Drop the subscription so
-		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		// Registration only fails on an informer that has already stopped, so whoever stopped it
+		// has closed (or is closing) its stop channel: do not close it again. Drop this informer's
+		// subscription, and only it (a newer one for the same type must survive), so the type reads
+		// as unsubscribed rather than as cold forever, and a later Subscribe retries.
 		logger.Errorf("[link] registering the cache handler for svcgroups.servicegroup.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
-		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
-			close(sub.(subscription).stop)
+		if cur, ok := subscriptionMap.Load(key); ok && cur.(subscription).informer == informer {
+			subscriptionMap.CompareAndDelete(key, cur)
 		}
 		return
 	}
@@ -14113,11 +14131,13 @@ func (c *svcgrouplinkinfoServicegroupTsmV1Chainer) link(key string, informer cac
 	}
 
 	if err != nil {
-		// Registration only fails on an informer that has already stopped. Drop the subscription so
-		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		// Registration only fails on an informer that has already stopped, so whoever stopped it
+		// has closed (or is closing) its stop channel: do not close it again. Drop this informer's
+		// subscription, and only it (a newer one for the same type must survive), so the type reads
+		// as unsubscribed rather than as cold forever, and a later Subscribe retries.
 		logger.Errorf("[link] registering the cache handler for svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
-		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
-			close(sub.(subscription).stop)
+		if cur, ok := subscriptionMap.Load(key); ok && cur.(subscription).informer == informer {
+			subscriptionMap.CompareAndDelete(key, cur)
 		}
 		return
 	}
@@ -15147,11 +15167,13 @@ func (c *accesscontrolpolicyPolicypkgTsmV1Chainer) link(key string, informer cac
 	}
 
 	if err != nil {
-		// Registration only fails on an informer that has already stopped. Drop the subscription so
-		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		// Registration only fails on an informer that has already stopped, so whoever stopped it
+		// has closed (or is closing) its stop channel: do not close it again. Drop this informer's
+		// subscription, and only it (a newer one for the same type must survive), so the type reads
+		// as unsubscribed rather than as cold forever, and a later Subscribe retries.
 		logger.Errorf("[link] registering the cache handler for accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
-		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
-			close(sub.(subscription).stop)
+		if cur, ok := subscriptionMap.Load(key); ok && cur.(subscription).informer == informer {
+			subscriptionMap.CompareAndDelete(key, cur)
 		}
 		return
 	}
@@ -16362,11 +16384,13 @@ func (c *acpconfigPolicypkgTsmV1Chainer) link(key string, informer cache.SharedI
 	}
 
 	if err != nil {
-		// Registration only fails on an informer that has already stopped. Drop the subscription so
-		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		// Registration only fails on an informer that has already stopped, so whoever stopped it
+		// has closed (or is closing) its stop channel: do not close it again. Drop this informer's
+		// subscription, and only it (a newer one for the same type must survive), so the type reads
+		// as unsubscribed rather than as cold forever, and a later Subscribe retries.
 		logger.Errorf("[link] registering the cache handler for acpconfigs.policypkg.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
-		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
-			close(sub.(subscription).stop)
+		if cur, ok := subscriptionMap.Load(key); ok && cur.(subscription).informer == informer {
+			subscriptionMap.CompareAndDelete(key, cur)
 		}
 		return
 	}
@@ -17199,11 +17223,13 @@ func (c *vmpolicyPolicypkgTsmV1Chainer) link(key string, informer cache.SharedIn
 	}
 
 	if err != nil {
-		// Registration only fails on an informer that has already stopped. Drop the subscription so
-		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		// Registration only fails on an informer that has already stopped, so whoever stopped it
+		// has closed (or is closing) its stop channel: do not close it again. Drop this informer's
+		// subscription, and only it (a newer one for the same type must survive), so the type reads
+		// as unsubscribed rather than as cold forever, and a later Subscribe retries.
 		logger.Errorf("[link] registering the cache handler for vmpolicies.policypkg.tsm.tanzu.vmware.com failed, dropping the subscription: %v", err)
-		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
-			close(sub.(subscription).stop)
+		if cur, ok := subscriptionMap.Load(key); ok && cur.(subscription).informer == informer {
+			subscriptionMap.CompareAndDelete(key, cur)
 		}
 		return
 	}

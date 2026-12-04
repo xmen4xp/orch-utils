@@ -716,16 +716,16 @@ func (group *{{$node.GroupTypeName}}) FinalizeDelete{{$node.BaseNodeName}}ByName
 	result, getErr := group.client.baseClient.
 		{{$node.GroupTypeName}}().
 		{{$node.GroupResourceNameTitle}}().Get(ctx, hashedName, metav1.GetOptions{})
-	if getErr != nil && !errors.IsNotFound(getErr) {
+	if getErr != nil {
+		if errors.IsNotFound(getErr) {
+			// Already gone: finalizing is idempotent. Its children cannot be listed without its
+			// labels, so there is nothing more this call can do for them.
+			return nil
+		}
 		return getErr
 	}
-	{{ if .Children }}
-	var labels map[string]string
-	if getErr == nil {
-		labels = result.GetLabels()
-	}
 	{{ range $key, $link := .Children }}
-	{{$link.FieldName}}Children, err := group.client.childNames{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}{{$link.FieldName}}(ctx, hashedName, labels, true)
+	{{$link.FieldName}}Children, err := group.client.childNames{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}{{$link.FieldName}}(ctx, hashedName, result.GetLabels(), true)
 	if err != nil {
 		return err
 	}
@@ -736,12 +736,7 @@ func (group *{{$node.GroupTypeName}}) FinalizeDelete{{$node.BaseNodeName}}ByName
 		RemoveChild("{{$node.CrdName}}", hashedName, "{{$link.CrdName}}", child)
 	}
 	{{ end }}
-	{{ end }}
 
-	if getErr != nil {
-		// The object is already gone.
-		return nil
-	}
 	var remainingFinalizers []string
 	for _, finalizer := range result.Finalizers {
 		if finalizer != nexusDeferredDeleteAnnotation {
@@ -1709,11 +1704,13 @@ func (c *{{$node.GroupResourceType}}Chainer) link(key string, informer cache.Sha
 	reg, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{})
 	{{end}}
 	if err != nil {
-		// Registration only fails on an informer that has already stopped. Drop the subscription so
-		// the type reads as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		// Registration only fails on an informer that has already stopped, so whoever stopped it
+		// has closed (or is closing) its stop channel: do not close it again. Drop this informer's
+		// subscription, and only it (a newer one for the same type must survive), so the type reads
+		// as unsubscribed rather than as cold forever, and a later Subscribe retries.
 		logger.Errorf("[link] registering the cache handler for {{$node.CrdName}} failed, dropping the subscription: %v", err)
-		if sub, ok := subscriptionMap.LoadAndDelete(key); ok {
-			close(sub.(subscription).stop)
+		if cur, ok := subscriptionMap.Load(key); ok && cur.(subscription).informer == informer {
+			subscriptionMap.CompareAndDelete(key, cur)
 		}
 		return
 	}
