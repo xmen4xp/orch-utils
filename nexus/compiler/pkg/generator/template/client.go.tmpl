@@ -69,6 +69,108 @@ type subscription struct {
 	informer     cache.SharedIndexInformer
 	stop chan    struct{}
 	WriteCacheObjects *sync.Map
+	// synced tracks the registration of the client's own handler for this type, which records
+	// every object in the parent/child cache. Its HasSynced is what HasSynced reports.
+	synced *syncState
+}
+
+// syncState holds the registration whose HasSynced says the informer's initial list has been
+// delivered to, and processed by, the client's own handler for a type.
+type syncState struct {
+	mu  sync.RWMutex
+	reg cache.ResourceEventHandlerRegistration
+}
+
+func (s *syncState) set(reg cache.ResourceEventHandlerRegistration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reg = reg
+}
+
+func (s *syncState) hasSynced() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.reg != nil && s.reg.HasSynced()
+}
+
+// hasSynced reports whether the type's informer has listed every existing object and the client
+// has recorded each in the parent/child cache. Like client-go's HasSynced, once true it stays true.
+func (s subscription) hasSynced() bool {
+	return s.synced.hasSynced()
+}
+
+// setSyncRegistration records the registration that tracks the initial sync of the type key.
+func setSyncRegistration(key string, reg cache.ResourceEventHandlerRegistration) {
+	if s, ok := subscriptionMap.Load(key); ok {
+		s.(subscription).synced.set(reg)
+	}
+}
+
+// cacheCold reports whether crdName is subscribed but its informer has not finished the initial
+// list. Reads that consult the cache (lists, parent/child lookups) are incomplete in that window and
+// must not treat "not in the cache" as "not on the server". A type that is not subscribed is not
+// cold: it has no cache to wait for.
+func cacheCold(crdName string) bool {
+	s, ok := subscriptionMap.Load(crdName)
+	return ok && !s.(subscription).hasSynced()
+}
+
+// cacheStale is cacheCold, plus: when the caller is about to change data (destructive), a type that
+// is not subscribed at all also counts. An unsubscribed type's children cache only holds what this
+// process created itself, so a cascade or finalize that trusted it would silently skip children
+// and orphan them.
+func cacheStale(crdName string, destructive bool) bool {
+	s, ok := subscriptionMap.Load(crdName)
+	if !ok {
+		return destructive
+	}
+	return !s.(subscription).hasSynced()
+}
+
+// childListPageSize bounds each server list made in place of a cold or unsubscribed cache.
+const childListPageSize = 500
+
+// HasSynced reports whether every type this process has subscribed to has synced (see
+// <Node>Chainer.HasSynced). It is false when nothing is subscribed, so a caller that forgot to
+// subscribe is never told the cache is complete. The subscriptions are process-wide.
+func (c *Clientset) HasSynced() bool {
+	subscribed := false
+	synced := true
+	subscriptionMap.Range(func(_, v interface{}) bool {
+		subscribed = true
+		if !v.(subscription).hasSynced() {
+			synced = false
+			return false
+		}
+		return true
+	})
+	return subscribed && synced
+}
+
+// WaitForCacheSync blocks until every given sync func returns true or ctx is done, like client-go's
+// cache.WaitForCacheSync. Pass the HasSynced method values of the chainers you depend on, for
+// example client.HdaiDM().Organizations("*").Projects("*").HasSynced. With none, it waits for every
+// type subscribed when it is called. Start garbage collection and other work that treats a missing
+// object as deleted only after it returns nil. On failure it returns an error wrapping
+// ErrCacheNotSynced.
+func (c *Clientset) WaitForCacheSync(ctx context.Context, syncs ...func() bool) error {
+	informerSynced := make([]cache.InformerSynced, 0, len(syncs))
+	for _, synced := range syncs {
+		informerSynced = append(informerSynced, synced)
+	}
+	if len(syncs) == 0 {
+		subscriptionMap.Range(func(_, v interface{}) bool {
+			informerSynced = append(informerSynced, v.(subscription).hasSynced)
+			return true
+		})
+		if len(informerSynced) == 0 {
+			return fmt.Errorf("%w: no types are subscribed", ErrCacheNotSynced)
+		}
+	}
+	if !cache.WaitForCacheSync(ctx.Done(), informerSynced...) {
+		return fmt.Errorf("%w: %w", ErrCacheNotSynced, ctx.Err())
+	}
+	return nil
 }
 
 // subscriptionMap will store crd string as key and value as subscription type,
@@ -80,6 +182,7 @@ func subscribe(key string, informer cache.SharedIndexInformer){
 		informer: informer,
 		stop: make(chan struct{}),
 		WriteCacheObjects: &sync.Map{},
+		synced: &syncState{},
 	}
 	go s.informer.Run(s.stop)
 	subscriptionMap.Store(key,s)
@@ -93,13 +196,10 @@ func (c *Clientset) SubscribeAll() {
 		informer := {{$node.GroupInformerImport}}.New{{$node.BaseNodeName}}Informer(c.baseClient, informerResyncPeriod * time.Second, cache.Indexers{})
 		subscribe(key, informer)
 
-		{{if $node.Parent.HasParent}}
 		chainer := {{$node.GroupResourceType}}Chainer{
 			client: c,
 		}
-		chainer.RegisterAddCallback(chainer.addCallback)
-		chainer.RegisterDeleteCallback(chainer.deleteCallback)
-		{{end}}
+		chainer.link(key, informer)
 	}
 	{{end}}
 }
@@ -156,7 +256,13 @@ func NewFakeClient() *Clientset {
 	client := &Clientset{}
 	scheme := runtime.NewScheme()
 	client.baseClient = fakeBaseClienset.NewSimpleClientset()
-	client.DynamicClient = fakeDynamicClientset.NewSimpleDynamicClient(scheme)
+	// The fake dynamic client panics on a list of a kind it was not told about, and Delete's
+	// pre-scan for deferred-delete descendants lists every descendant kind, so tell it all of them.
+	client.DynamicClient = fakeDynamicClientset.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+		{{- range $key, $node := .Nodes }}
+		gvrForCrdName("{{$node.CrdName}}"): "{{$node.BaseNodeName}}List",
+		{{- end }}
+	})
 	{{ range $key, $group := .ApiGroups }}{{$group.InitApiGroups}}{{ end }}
 	return client
 }
@@ -527,7 +633,11 @@ func (group *{{$node.GroupTypeName}}) Delete{{$node.BaseNodeName}}ByName(ctx con
 	{{ if $node.DeferredDelete }}
 	{{ else }}
 	{{ range $key, $link := .Children }}
-	for _, child := range GetChildren("{{$node.CrdName}}", hashedName, "{{$link.CrdName}}") {
+	{{$link.FieldName}}Children, err := group.client.childNames{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}{{$link.FieldName}}(ctx, hashedName, result.GetLabels(), true)
+	if err != nil {
+		return err
+	}
+	for _, child := range {{$link.FieldName}}Children {
 		err := group.client.{{$link.SimpleGroupTypeName}}().Delete{{$link.BaseNodeName}}ByName(ctx, child)
 		if err != nil && errors.IsNotFound(err) == false {
 			return err
@@ -603,8 +713,23 @@ func (group *{{$node.GroupTypeName}}) Delete{{$node.BaseNodeName}}ByName(ctx con
 // This is meant for the owning controller to call on itself once it has decided it's ready to
 // complete its own teardown, not for arbitrary callers.
 func (group *{{$node.GroupTypeName}}) FinalizeDelete{{$node.BaseNodeName}}ByName(ctx context.Context, hashedName string) error {
+	result, getErr := group.client.baseClient.
+		{{$node.GroupTypeName}}().
+		{{$node.GroupResourceNameTitle}}().Get(ctx, hashedName, metav1.GetOptions{})
+	if getErr != nil {
+		if errors.IsNotFound(getErr) {
+			// Already gone: finalizing is idempotent. Its children cannot be listed without its
+			// labels, so there is nothing more this call can do for them.
+			return nil
+		}
+		return getErr
+	}
 	{{ range $key, $link := .Children }}
-	for _, child := range GetChildren("{{$node.CrdName}}", hashedName, "{{$link.CrdName}}") {
+	{{$link.FieldName}}Children, err := group.client.childNames{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}{{$link.FieldName}}(ctx, hashedName, result.GetLabels(), true)
+	if err != nil {
+		return err
+	}
+	for _, child := range {{$link.FieldName}}Children {
 		if err := group.client.{{$link.SimpleGroupTypeName}}().Delete{{$link.BaseNodeName}}ByName(ctx, child); err != nil && errors.IsNotFound(err) == false {
 			return err
 		}
@@ -612,15 +737,6 @@ func (group *{{$node.GroupTypeName}}) FinalizeDelete{{$node.BaseNodeName}}ByName
 	}
 	{{ end }}
 
-	result, err := group.client.baseClient.
-		{{$node.GroupTypeName}}().
-		{{$node.GroupResourceNameTitle}}().Get(ctx, hashedName, metav1.GetOptions{})
-	if err != nil {
-		if errors.IsNotFound(err) {
-			return nil
-		}
-		return err
-	}
 	var remainingFinalizers []string
 	for _, finalizer := range result.Finalizers {
 		if finalizer != nexusDeferredDeleteAnnotation {
@@ -654,6 +770,58 @@ func (group *{{$node.GroupTypeName}}) FinalizeDelete{{$node.BaseNodeName}}ByName
 		return err
 	}
 	return nil
+}
+{{ end }}
+
+{{ range $key, $link := .Children }}
+// serverChildren{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}{{$link.FieldName}} lists the {{$link.FieldName}} children of a
+// {{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}} (whose labels are parentLabels) from the server, bypassing the cache. It
+// is the answer while the {{$link.CrdName}} informer has not finished its initial list (or, for
+// destructive callers, was never started), when the parent/child cache may be missing children. A
+// failed list wraps ErrCacheNotSynced: the caller cannot tell whether children exist, and must not
+// assume they do not.
+func (c *Clientset) serverChildren{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}{{$link.FieldName}}(ctx context.Context,
+	parentLabels map[string]string) ([]{{$link.GroupBaseImport}}, error) {
+	opts, err := childListOptions(parentLabels, "{{$node.CrdName}}")
+	if err != nil {
+		return nil, fmt.Errorf("listing {{$link.CrdName}} children from the server: %w", err)
+	}
+	// Each page is a quorum read (no resourceVersion): a cached read could miss a child created a
+	// moment ago, which is the false "not found" this fallback exists to avoid.
+	opts.Limit = childListPageSize
+	var items []{{$link.GroupBaseImport}}
+	for {
+		list, err := c.baseClient.{{$link.GroupTypeName}}().{{$link.GroupResourceNameTitle}}().List(ctx, opts)
+		if err != nil {
+			return nil, fmt.Errorf("%w: listing {{$link.CrdName}} children from the server: %w", ErrCacheNotSynced, err)
+		}
+		items = append(items, list.Items...)
+		if list.Continue == "" {
+			return items, nil
+		}
+		opts.Continue = list.Continue
+	}
+}
+
+// childNames{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}{{$link.FieldName}} returns the hashed names of the {{$link.FieldName}} children
+// of the {{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}} named hashedName (whose labels are parentLabels). Once the {{$link.CrdName}}
+// informer has synced they come from the parent/child cache; until then the cache may be missing
+// children, so the server is asked instead.
+func (c *Clientset) childNames{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}{{$link.FieldName}}(ctx context.Context,
+	hashedName string, parentLabels map[string]string, destructive bool) ([]string, error) {
+	if !cacheStale("{{$link.CrdName}}", destructive) {
+		return GetChildren("{{$node.CrdName}}", hashedName, "{{$link.CrdName}}"), nil
+	}
+	logger.Debugf("[childNames] {{$link.CrdName}} cache not synced; listing children of %s from the server", hashedName)
+	items, err := c.serverChildren{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}{{$link.FieldName}}(ctx, parentLabels)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(items))
+	for i := range items {
+		names = append(names, items[i].GetName())
+	}
+	return names, nil
 }
 {{ end }}
 
@@ -966,17 +1134,36 @@ func (group *{{$node.GroupTypeName}}) Update{{$node.BaseNodeName}}ByName(ctx con
 func (group *{{$node.GroupTypeName}}) List{{$node.GroupResourceNameTitle}}(ctx context.Context,
 	opts metav1.ListOptions) (result []*{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}, err error) {
 	key := "{{$node.CrdName}}"
-	if s,ok := subscriptionMap.Load(key); ok {
-		items := s.(subscription).informer.GetStore().List()
-		result = make([]*{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}, len(items))
-		for k, v := range items {
-			item, _ := v.(*{{$node.GroupBaseImport}})
-			result[k] = &{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}{
-				client: group.client,
-				{{$node.BaseNodeName}}: item,
+	// Served from the cache only once it has synced; before that it would be empty or partial,
+	// so the server answers. Either way the result is the same: the cache applies the label
+	// selector; field selectors and continue tokens, which it cannot answer, always go to the
+	// server; and a cold subscribed type drops Limit so it returns everything, as the cache does.
+	s, subscribed := subscriptionMap.Load(key)
+	cacheable := subscribed && opts.FieldSelector == "" && opts.Continue == ""
+	if cacheable && s.(subscription).hasSynced() {
+		selector := k8slabels.Everything()
+		if opts.LabelSelector != "" {
+			var parseErr error
+			if selector, parseErr = k8slabels.Parse(opts.LabelSelector); parseErr != nil {
+				return nil, parseErr
 			}
 		}
+		items := s.(subscription).informer.GetStore().List()
+		result = make([]*{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}, 0, len(items))
+		for _, v := range items {
+			item, _ := v.(*{{$node.GroupBaseImport}})
+			if !selector.Matches(k8slabels.Set(item.Labels)) {
+				continue
+			}
+			result = append(result, &{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}{
+				client: group.client,
+				{{$node.BaseNodeName}}: item,
+			})
+		}
 	} else {
+		if cacheable {
+			opts.Limit = 0
+		}
 		list, err := group.client.baseClient.{{$node.GroupTypeName}}().
 		{{$node.GroupResourceNameTitle}}().List(ctx, opts)
 		if err != nil {
@@ -1158,9 +1345,15 @@ func (c *Clientset) Delete{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}(ct
 type {{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}{{$link.FieldName}} struct {
        client *Clientset
        {{$link.FieldName}} []{{$node.BaseImportName}}.Child
+       // err is set when the children could not be listed reliably (see ErrCacheNotSynced);
+       // Next returns it.
+       err error
 }
 
 func (n *{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}{{$link.FieldName}}) Next(ctx context.Context) (*{{$link.SimpleGroupTypeName}}{{$link.BaseNodeName}}, error) {
+       if n.err != nil {
+               return nil, n.err
+       }
        for index, child := range n.{{$link.FieldName}} {
                logger.Debugf("[{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}{{$link.FieldName}} Next] Get next {{$link.FieldName}} with name %s", child.Name)
                obj, err := n.client.{{$link.SimpleGroupTypeName}}().Get{{$link.BaseNodeName}}ByName(ctx, child.Name)
@@ -1180,11 +1373,18 @@ func (n *{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}{{$link.FieldName}})
        return nil, nil
 }
 
-// GetAll{{$link.FieldName}}Iter returns an iterator for all children of given type
+// GetAll{{$link.FieldName}}Iter returns an iterator for all children of given type. While the
+// {{$link.CrdName}} cache has not synced the children are listed from the server; if that fails the
+// iterator's Next returns an error wrapping ErrCacheNotSynced.
 func (obj *{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}) GetAll{{$link.FieldName}}Iter(ctx context.Context) (
                result {{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}{{$link.FieldName}}) {
     result.client = obj.client
-	for _, v := range GetChildren("{{$node.CrdName}}", obj.Name, "{{$link.CrdName}}") {
+	names, err := obj.client.childNames{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}{{$link.FieldName}}(ctx, obj.Name, obj.GetLabels(), false)
+	if err != nil {
+		result.err = err
+		return
+	}
+	for _, v := range names {
 		result.{{$link.FieldName}} = append(result.{{$link.FieldName}}, {{$node.BaseImportName}}.Child{
 			Group: "{{$link.Group}}",
 			Kind: "{{$link.Kind}}",
@@ -1194,9 +1394,24 @@ func (obj *{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}) GetAll{{$link.Fi
     return
 }
 
-// GetAll{{$link.FieldName}} returns all children of a given type
+// GetAll{{$link.FieldName}} returns all children of a given type. While the {{$link.CrdName}} cache
+// has not synced the children are read from the server, and a failure to do so is an error
+// wrapping ErrCacheNotSynced rather than an empty result.
 func (obj *{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}) GetAll{{$link.FieldName}}(ctx context.Context) (
 		result []*{{$link.SimpleGroupTypeName}}{{$link.BaseNodeName}}, err error) {
+	if cacheCold("{{$link.CrdName}}") {
+		items, err := obj.client.serverChildren{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}{{$link.FieldName}}(ctx, obj.GetLabels())
+		if err != nil {
+			return nil, err
+		}
+		for i := range items {
+			result = append(result, &{{$link.SimpleGroupTypeName}}{{$link.BaseNodeName}}{
+				client: obj.client,
+				{{$link.BaseNodeName}}: &items[i],
+			})
+		}
+		return result, nil
+	}
 	for _, v := range GetChildren("{{$node.CrdName}}", obj.Name, "{{$link.CrdName}}") {
 		logger.Debugf("[{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}} GetAll{{$link.FieldName}}] Get next {{$link.FieldName}} with name %s", v)
 		l, err := obj.client.{{$link.SimpleGroupTypeName}}().Get{{$link.BaseNodeName}}ByName(ctx, v)
@@ -1219,13 +1434,19 @@ func (obj *{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}) Get{{$link.Field
 	parentLabels["{{$node.CrdName}}"] = obj.DisplayName()
 	childHashName := helper.GetHashedName("{{$link.CrdName}}", parentLabels, displayName)
 	logger.Debugf("[Get{{$link.FieldName}}] in {{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}} with name %s, displayName %s, parentLabels %#v", childHashName, displayName, parentLabels)
-	if IsChildExists("{{$node.CrdName}}", obj.Name, "{{$link.CrdName}}", childHashName) == false {
+	// Until the child type's cache has synced it may be missing children, so its answer is not
+	// authoritative: the server decides.
+	cold := cacheCold("{{$link.CrdName}}")
+	if !cold && IsChildExists("{{$node.CrdName}}", obj.Name, "{{$link.CrdName}}", childHashName) == false {
 		logger.Debugf("[Get{{$link.FieldName}}] ChildNotFound {{$link.FieldName}} with name %s, displayName %s ", childHashName, displayName)
 		return nil, NewChildNotFound(obj.DisplayName(), "{{$node.SimpleGroupTypeName}}.{{$node.BaseNodeName}}", "{{$link.FieldName}}", displayName)
 	}
 
 	logger.Debugf("[Get{{$link.FieldName}}] invoke Get{{$link.BaseNodeName}}ByName name %s, displayName %s", childHashName, displayName)
 	result, err = obj.client.{{$link.SimpleGroupTypeName}}().Get{{$link.BaseNodeName}}ByName(ctx, childHashName)
+	if cold && errors.IsNotFound(err) {
+		return nil, NewChildNotFound(obj.DisplayName(), "{{$node.SimpleGroupTypeName}}.{{$node.BaseNodeName}}", "{{$link.FieldName}}", displayName)
+	}
 	return
 }
 
@@ -1233,7 +1454,10 @@ func (obj *{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}) Get{{$link.Field
 // Get{{$link.FieldName}} returns child of given type
 func (obj *{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}) Get{{$link.FieldName}}(ctx context.Context) (
 		result *{{$link.SimpleGroupTypeName}}{{$link.BaseNodeName}}, err error) {
-	children := GetChildren("{{$node.CrdName}}", obj.Name, "{{$link.CrdName}}")
+	children, err := obj.client.childNames{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}{{$link.FieldName}}(ctx, obj.Name, obj.GetLabels(), false)
+	if err != nil {
+		return nil, err
+	}
 	if len(children) == 0 {
 			return nil, NewChildNotFound(obj.DisplayName(), "{{$node.SimpleGroupTypeName}}.{{$node.BaseNodeName}}", "{{$link.FieldName}}")
 	}
@@ -1288,11 +1512,15 @@ func (obj *{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}) Delete{{$link.Fi
 	}
 	parentLabels["{{$node.CrdName}}"] = obj.DisplayName()
 	childHashName := helper.GetHashedName("{{$link.CrdName}}", parentLabels, displayName)
-	if IsChildExists("{{$node.CrdName}}", obj.Name, "{{$link.CrdName}}", childHashName) == false {
+	cold := cacheStale("{{$link.CrdName}}", true)
+	if !cold && IsChildExists("{{$node.CrdName}}", obj.Name, "{{$link.CrdName}}", childHashName) == false {
 		return NewChildNotFound(obj.DisplayName(), "{{$node.SimpleGroupTypeName}}.{{$node.BaseNodeName}}", "{{$link.FieldName}}", displayName)
 	}
 
 	err = obj.client.{{$link.SimpleGroupTypeName}}().Delete{{$link.BaseNodeName}}ByName(ctx, childHashName)
+	if cold && errors.IsNotFound(err) {
+		return NewChildNotFound(obj.DisplayName(), "{{$node.SimpleGroupTypeName}}.{{$node.BaseNodeName}}", "{{$link.FieldName}}", displayName)
+	}
 	if err != nil {
 		return err
 	}
@@ -1305,7 +1533,10 @@ func (obj *{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}) Delete{{$link.Fi
 }
 {{ else}}
 func (obj *{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}) Delete{{$link.FieldName}}(ctx context.Context) (err error) {
-	children := GetChildren("{{$node.CrdName}}", obj.Name, "{{$link.CrdName}}")
+	children, err := obj.client.childNames{{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}{{$link.FieldName}}(ctx, obj.Name, obj.GetLabels(), true)
+	if err != nil {
+		return err
+	}
 	if len(children) > 1 {
 		logger.Panicf("[ Delete{{$link.FieldName}}] Cannot have more than 1 unnamed link for object %s. Current children %d", obj.GetName(), len(children))
 	}
@@ -1441,11 +1672,49 @@ func (c *{{$node.GroupResourceType}}Chainer) Subscribe(){
 	if _, ok := subscriptionMap.Load(key); !ok {
 		informer := {{$node.GroupInformerImport}}.New{{$node.BaseNodeName}}Informer(c.client.baseClient, informerResyncPeriod * time.Second, cache.Indexers{})
 		subscribe(key, informer)
-		{{if .Parent.HasParent}}
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-		{{end}}
+		c.link(key, informer)
 	}
+}
+
+// HasSynced reports whether this type's informer has listed every existing object and the
+// client has recorded each in its parent/child cache, so lookups of this type and of the
+// children of other types served from the cache are complete. It is false while the initial list
+// is pending and while the type is not subscribed; once true it stays true. Pass the method
+// value to Clientset.WaitForCacheSync, and gate anything that treats a missing object as deleted
+// on it.
+func (c *{{$node.GroupResourceType}}Chainer) HasSynced() bool {
+	s, ok := subscriptionMap.Load("{{$node.CrdName}}")
+	return ok && s.(subscription).hasSynced()
+}
+
+// link registers the client's own handler for the type: it keeps the parent/child cache in step
+// with the informer, and its registration is what HasSynced reports. It is called once, when the
+// informer is created.
+func (c *{{$node.GroupResourceType}}Chainer) link(key string, informer cache.SharedIndexInformer) {
+	var (
+		reg cache.ResourceEventHandlerRegistration
+		err error
+	)
+	{{if .Parent.HasParent}}
+	reg, err = c.RegisterAddCallback(c.addCallback)
+	if err == nil {
+		_, err = c.RegisterDeleteCallback(c.deleteCallback)
+	}
+	{{else}}
+	reg, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{})
+	{{end}}
+	if err != nil {
+		// Registration only fails on an informer that has already stopped, so whoever stopped it
+		// has closed (or is closing) its stop channel: do not close it again. Drop this informer's
+		// subscription, and only it (a newer one for the same type must survive), so the type reads
+		// as unsubscribed rather than as cold forever, and a later Subscribe retries.
+		logger.Errorf("[link] registering the cache handler for {{$node.CrdName}} failed, dropping the subscription: %v", err)
+		if cur, ok := subscriptionMap.Load(key); ok && cur.(subscription).informer == informer {
+			subscriptionMap.CompareAndDelete(key, cur)
+		}
+		return
+	}
+	setSyncRegistration(key, reg)
 }
 
 func (c *{{$node.GroupResourceType}}Chainer) Unsubscribe(){
@@ -1502,11 +1771,7 @@ func (c *{{$node.GroupResourceType}}Chainer) RegisterEventHandler(addCB func(obj
 		fmt.Println("Informer doesn't exists for {{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}, so creating a new one")
 		informer = {{$node.GroupInformerImport}}.New{{$node.BaseNodeName}}Informer(c.client.baseClient, informerResyncPeriod * time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		{{if .Parent.HasParent}}
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-		{{end}}
+		c.link(key, informer)
 	}
 	registrationId, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}){
@@ -1595,11 +1860,7 @@ func (c *{{$node.GroupResourceType}}Chainer) RegisterAddCallback(cbfn func(obj *
 		fmt.Println("Informer doesn't exists for {{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}, so creating a new one")
 		informer = {{$node.GroupInformerImport}}.New{{$node.BaseNodeName}}Informer(c.client.baseClient, informerResyncPeriod * time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		{{if .Parent.HasParent}}
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-		{{end}}
+		c.link(key, informer)
 	}
 
     registrationId,err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -1662,11 +1923,7 @@ func (c *{{$node.GroupResourceType}}Chainer) RegisterUpdateCallback(cbfn func(ol
 		fmt.Println("Informer doesn't exists for {{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}, so creating a new one")
 		informer = {{$node.GroupInformerImport}}.New{{$node.BaseNodeName}}Informer(c.client.baseClient, informerResyncPeriod * time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		{{if .Parent.HasParent}}
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-		{{end}}
+		c.link(key, informer)
 	}
 
 	registrationId,err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -1704,11 +1961,7 @@ func (c *{{$node.GroupResourceType}}Chainer) RegisterDeleteCallback(cbfn func(ob
 		fmt.Println("Informer doesn't exists for {{$node.SimpleGroupTypeName}}{{$node.BaseNodeName}}, so creating a new one")
 		informer = {{$node.GroupInformerImport}}.New{{$node.BaseNodeName}}Informer(c.client.baseClient, informerResyncPeriod * time.Second, cache.Indexers{})
 		subscribe(key, informer)
-
-		{{if .Parent.HasParent}}
-		c.RegisterAddCallback(c.addCallback)
-		c.RegisterDeleteCallback(c.deleteCallback)
-		{{end}}
+		c.link(key, informer)
 	}
 
     registrationId,err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{

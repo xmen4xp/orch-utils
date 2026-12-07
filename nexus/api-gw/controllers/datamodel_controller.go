@@ -10,6 +10,7 @@ import (
 	"errors"
 
 	"nexus-api-gw/pkg/model"
+	"nexus-api-gw/pkg/readiness"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -27,6 +28,8 @@ type DatamodelReconciler struct {
 	Scheme  *runtime.Scheme
 	StopCh  chan struct{}
 	Dynamic dynamic.Interface
+	// Tracker records the Datamodels reconciled at least once, for the readyz check. May be nil.
+	Tracker *readiness.Tracker
 }
 
 //+kubebuilder:rbac:groups=apiextensions.k8s.io.api-gw.com,resources=datamodels,verbs=get;list;watch;create;update;patch;delete
@@ -68,6 +71,7 @@ func (r *DatamodelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	}
 	model.ConstructDatamodel(eventType, req.Name, obj)
 
+	r.Tracker.Reconciled(readiness.KindDatamodel, req.Name)
 	return ctrl.Result{}, nil
 }
 

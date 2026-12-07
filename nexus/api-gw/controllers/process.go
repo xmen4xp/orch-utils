@@ -69,16 +69,12 @@ func (r *CustomResourceDefinitionReconciler) ProcessAnnotation(crdType string,
 	)
 	model.ConstructMapCRDTypeToRestUris(eventType, crdType, n.NexusRestAPIGen)
 
-	// Restart echo server
+	// Restart echo server. The restart replays every known CRD's routes from the model
+	// (EchoServer.ReplayNexusCRDRoutes), and the two Construct calls above already queued this
+	// CRD's own URIs and type, so nothing else needs to be re-queued. Re-queuing every known CRD
+	// here made startup quadratic: each of N CRD reconciles queued N notifications, each of which
+	// re-registered routes, updated status and rebuilt the whole openapi spec.
 	r.StopCh <- struct{}{}
-
-	for cType, uris := range model.CrdTypeToRestUris {
-		model.RestURIChan <- model.NexusCRDRestURIs{
-			CRDType:  cType,
-			RestURIs: uris,
-		}
-		model.CrdTypeChan <- cType
-	}
 	return nil
 }
 

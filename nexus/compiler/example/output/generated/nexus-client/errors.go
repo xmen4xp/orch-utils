@@ -175,6 +175,17 @@ func IsLinkNotFound(err error) bool {
 	return errors.As(err, &LinkNotFoundError{})
 }
 
+// ErrCacheNotSynced reports that a read could not be answered reliably because the client's informer
+// cache for the requested type has not finished its initial list, and the fallback read from the
+// server failed too (or the caller gave up waiting for the cache). It is returned instead of a
+// misleading "not found": an empty or partial cache must never be mistaken for an empty server.
+var ErrCacheNotSynced = errors.New("nexus cache not synced")
+
+// IsCacheNotSynced reports whether err is, or wraps, ErrCacheNotSynced.
+func IsCacheNotSynced(err error) bool {
+	return errors.Is(err, ErrCacheNotSynced)
+}
+
 type SingletonNameError struct {
 	errMessage string
 }
