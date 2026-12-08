@@ -37,6 +37,7 @@ const (
 	rbacScopeHeader         = "x-rbac-scope"
 	rbacLastUpdatedByHeader = "x-rbac-last-updated-by"
 	lastUpdatedByAnnotation = "hdai/last-updated-by"
+	createdByAnnotation     = "hdai/created-by"
 )
 
 type DefaultResponse struct {
@@ -565,7 +566,10 @@ func handleCreateObject(nc *NexusContext, gvr schema.GroupVersionResource, crdIn
 
 	var annotations map[string]string
 	if lastUpdatedBy != "" {
-		annotations = map[string]string{lastUpdatedByAnnotation: lastUpdatedBy}
+		annotations = map[string]string{
+			lastUpdatedByAnnotation: lastUpdatedBy,
+			createdByAnnotation:     lastUpdatedBy,
+		}
 	}
 
 	err := client.CreateObject(gvr, crdNameParts[1], hashedName, labels, annotations, body, finalizers)

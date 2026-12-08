@@ -26,6 +26,7 @@ import (
 const (
 	testLastUpdatedByUser = "test-user@cisco.com"
 	hdaiLastUpdatedByKey  = "hdai/last-updated-by"
+	hdaiCreatedByKey      = "hdai/created-by"
 	rootCRDType           = "roots.root.vmware.org"
 	rootNexusURI          = "/v1/roots/{Root.root}"
 )
@@ -127,6 +128,7 @@ var _ = ginkgo.Describe("last-updated-by annotation", ginkgo.Ordered, func() {
 		annotations, ok := metadata["annotations"].(map[string]interface{})
 		gomega.Expect(ok).To(gomega.BeTrue(), "annotations not set on created object")
 		gomega.Expect(annotations[hdaiLastUpdatedByKey]).To(gomega.Equal(testLastUpdatedByUser))
+		gomega.Expect(annotations[hdaiCreatedByKey]).To(gomega.Equal(testLastUpdatedByUser))
 	})
 
 	ginkgo.It("PUT (create) without x-rbac-last-updated-by does not set annotation", func() {
@@ -152,7 +154,8 @@ var _ = ginkgo.Describe("last-updated-by annotation", ginkgo.Ordered, func() {
 
 		metadata := (*created)["metadata"].(map[string]interface{})
 		annotations, _ := metadata["annotations"].(map[string]interface{})
-		gomega.Expect(annotations[hdaiLastUpdatedByKey]).To(gomega.BeEmpty())
+		gomega.Expect(annotations).NotTo(gomega.HaveKey(hdaiLastUpdatedByKey))
+		gomega.Expect(annotations).NotTo(gomega.HaveKey(hdaiCreatedByKey))
 	})
 
 	ginkgo.It("PUT (update) with x-rbac-last-updated-by sets hdai/last-updated-by annotation on existing object", func() {
@@ -180,6 +183,7 @@ var _ = ginkgo.Describe("last-updated-by annotation", ginkgo.Ordered, func() {
 		metadata := (*updated)["metadata"].(map[string]interface{})
 		annotations := metadata["annotations"].(map[string]interface{})
 		gomega.Expect(annotations[hdaiLastUpdatedByKey]).To(gomega.Equal("updater@cisco.com"))
+		gomega.Expect(annotations[hdaiCreatedByKey]).To(gomega.Equal(testLastUpdatedByUser), "created-by must not change on update")
 	})
 
 	ginkgo.It("PATCH spec with x-rbac-last-updated-by returns 200 with annotation in patch", func() {
@@ -196,6 +200,18 @@ var _ = ginkgo.Describe("last-updated-by annotation", ginkgo.Ordered, func() {
 		err = json.Unmarshal(rec.Body.Bytes(), &resp)
 		gomega.Expect(err).To(gomega.BeNil())
 		gomega.Expect(resp["message"]).To(gomega.Equal("Patch applied successfully"))
+
+		list, err := client.Client.Resource(rootGVR).List(context.TODO(), metav1.ListOptions{})
+		gomega.Expect(err).To(gomega.BeNil())
+		var annotations map[string]string
+		for i := range list.Items {
+			if list.Items[i].GetLabels()["nexus/display_name"] == "myroot" {
+				annotations = list.Items[i].GetAnnotations()
+				break
+			}
+		}
+		gomega.Expect(annotations).NotTo(gomega.BeNil())
+		gomega.Expect(annotations[hdaiCreatedByKey]).To(gomega.Equal(testLastUpdatedByUser), "created-by must not change on patch")
 	})
 
 	ginkgo.It("PATCH spec without x-rbac-last-updated-by returns 200", func() {
