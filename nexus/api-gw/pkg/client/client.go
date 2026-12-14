@@ -199,9 +199,9 @@ func DeleteObject(gvr schema.GroupVersionResource, crdType string, crdInfo model
 // node is meant to be a deliberate, explicit action, not an incidental side effect of deleting an
 // ancestor.
 func blockingDeferredDescendant(crdType string, listOpts metav1.ListOptions) (string, error) {
-	crdInfo := model.CrdTypeToNodeInfo[crdType]
+	crdInfo, _ := model.GetCRDTypeToNodeInfo(crdType)
 	for childType := range crdInfo.Children {
-		childInfo := model.CrdTypeToNodeInfo[childType]
+		childInfo, _ := model.GetCRDTypeToNodeInfo(childType)
 		list, err := Client.Resource(gvrForCrdType(childType)).List(context.TODO(), listOpts)
 		if err != nil {
 			return "", err
@@ -269,7 +269,7 @@ func cascadeListOptions(objectLabels map[string]string, crdType string, parentHi
 }
 
 func DeleteChildren(crdType string, listOpts metav1.ListOptions) error {
-	crdInfo := model.CrdTypeToNodeInfo[crdType]
+	crdInfo, _ := model.GetCRDTypeToNodeInfo(crdType)
 	gvr := gvrForCrdType(crdType)
 
 	if crdInfo.DeferredDelete {

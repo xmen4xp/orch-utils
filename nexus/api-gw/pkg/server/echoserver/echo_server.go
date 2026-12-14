@@ -207,14 +207,11 @@ func (s *EchoServer) RegisterNexusRoutes() {
 // server's bookkeeping do not skip routes on the new server.
 func (s *EchoServer) ReplayNexusCRDRoutes() {
 	count := 0
-	for crdType, uris := range model.CrdTypeToRestUris {
+	for crdType, uris := range model.GetAllCrdTypeToRestUris() {
 		// Drop the previous server's bookkeeping for this CRD so that the new
 		// server's Register() calls don't see "already registered" collisions.
 		model.GlobalRouteRegistry.UnregisterByCR(crdType, model.RouteSourceNexusCRD)
-		for _, u := range uris {
-			if httpCodesResponse, ok := u.Methods[http.MethodPut]; ok {
-				u.Methods[http.MethodPatch] = httpCodesResponse
-			}
+		for _, u := range model.WithPatchAlias(uris) {
 			registered, _ := s.RegisterRouter(u, crdType)
 			count += len(registered)
 		}
@@ -514,10 +511,7 @@ func (s *EchoServer) NodeUpdateNotifications(stopCh chan struct{}) error {
 			var allRegisteredRoutes []model.RegisteredRoute
 			var allCollisions []model.CollisionInfo
 
-			for _, v := range nexusCRDURIs.RestURIs {
-				if httpCodesResponse, ok := v.Methods[http.MethodPut]; ok {
-					v.Methods[http.MethodPatch] = httpCodesResponse
-				}
+			for _, v := range model.WithPatchAlias(nexusCRDURIs.RestURIs) {
 				registered, collisions := s.RegisterRouter(v, nexusCRDURIs.CRDType)
 				allRegisteredRoutes = append(allRegisteredRoutes, registered...)
 				allCollisions = append(allCollisions, collisions...)

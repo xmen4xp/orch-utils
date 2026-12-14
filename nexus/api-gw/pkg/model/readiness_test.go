@@ -50,6 +50,9 @@ var _ = ginkgo.Describe("RoutesRegistered", func() {
 		gomega.Expect(model.RoutesRegistered()).To(gomega.HaveOccurred(), "PUT is still missing")
 
 		gomega.Expect(model.GlobalRouteRegistry.Register(uri, "PUT", owner)).To(gomega.Succeed())
+		gomega.Expect(model.RoutesRegistered()).To(gomega.HaveOccurred(), "the PATCH alias of PUT is still missing")
+
+		gomega.Expect(model.GlobalRouteRegistry.Register(uri, "PATCH", owner)).To(gomega.Succeed())
 		gomega.Expect(model.RoutesRegistered()).To(gomega.Succeed())
 	})
 

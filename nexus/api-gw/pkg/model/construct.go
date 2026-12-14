@@ -7,6 +7,7 @@ package model
 
 import (
 	"fmt"
+	"net/http"
 	"sync"
 
 	"github.com/open-edge-platform/infra-core/inventory/v2/pkg/logging"
@@ -177,15 +178,40 @@ func ConstructMapCRDTypeToRestUris(eventType EventType, crdType string, restSpec
 		return
 	}
 
-	log.Debug().Msgf("Constructing map CRD type to rest uris for %s %v", crdType, restSpec.Uris)
-	CrdTypeToRestUris[crdType] = restSpec.Uris
+	uris := WithPatchAlias(restSpec.Uris)
+	log.Debug().Msgf("Constructing map CRD type to rest uris for %s %v", crdType, uris)
+	CrdTypeToRestUris[crdType] = uris
 	crdTypeToRestUrisMutex.Unlock()
 
 	// Push new uris to chan - MUST be outside mutex to avoid deadlock
 	RestURIChan <- NexusCRDRestURIs{
 		CRDType:  crdType,
-		RestURIs: restSpec.Uris,
+		RestURIs: uris,
 	}
+}
+
+// WithPatchAlias returns uris with a PATCH method (sharing the PUT responses) added to every URI that
+// has PUT. It never modifies uris or the Methods maps they hold: those maps are shared with the cache
+// and read concurrently, so a URI that needs the alias gets a copy of its Methods map.
+func WithPatchAlias(uris []nexus.RestURIs) []nexus.RestURIs {
+	if uris == nil {
+		return nil
+	}
+	out := make([]nexus.RestURIs, len(uris))
+	for i, u := range uris {
+		if putResponses, ok := u.Methods[http.MethodPut]; ok {
+			if _, hasPatch := u.Methods[http.MethodPatch]; !hasPatch {
+				methods := make(map[nexus.HTTPMethod]nexus.HTTPCodesResponse, len(u.Methods)+1)
+				for m, r := range u.Methods {
+					methods[m] = r
+				}
+				methods[http.MethodPatch] = putResponses
+				u.Methods = methods
+			}
+		}
+		out[i] = u
+	}
+	return out
 }
 
 func ConstructMapURIToURIInfo(eventType EventType, m map[string]RestURIInfo) {
@@ -239,6 +265,28 @@ func GetAllCrdTypeToNodeInfo() map[string]NodeInfo {
 	return result
 }
 
+func GetAllURIToURIInfo() map[string]RestURIInfo {
+	URIToURIInfoMutex.Lock()
+	defer URIToURIInfoMutex.Unlock()
+	result := make(map[string]RestURIInfo, len(URIToURIInfo))
+	for k, v := range URIToURIInfo {
+		result[k] = v
+	}
+	return result
+}
+
+func GetAllDatamodelInfo() map[string]DatamodelInfo {
+	DatamodelToDatamodelInfoMutex.Lock()
+	defer DatamodelToDatamodelInfoMutex.Unlock()
+	result := make(map[string]DatamodelInfo, len(DatamodelToDatamodelInfo))
+	for k, v := range DatamodelToDatamodelInfo {
+		result[k] = v
+	}
+	return result
+}
+
+// GetAllCrdTypeToRestUris returns a snapshot of the map. The slices, and the Methods maps inside them,
+// are shared with the cache and must be treated as read-only (the cache never mutates them either).
 func GetAllCrdTypeToRestUris() map[string][]nexus.RestURIs {
 	crdTypeToRestUrisMutex.Lock()
 	defer crdTypeToRestUrisMutex.Unlock()
