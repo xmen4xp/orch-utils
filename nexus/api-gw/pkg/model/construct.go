@@ -8,6 +8,7 @@ package model
 import (
 	"fmt"
 	"net/http"
+	"reflect"
 	"sync"
 
 	"github.com/open-edge-platform/infra-core/inventory/v2/pkg/logging"
@@ -112,15 +113,10 @@ func ConstructMapURIToCRDType(eventType EventType, crdType string, apiURIs []nex
 	}
 }
 
-func ConstructMapCRDTypeToNode(eventType EventType, crdType, name string, parentHierarchy []string,
-	children, links map[string]NodeHelperChild, isSingleton bool, description string, deferredDelete bool,
-) {
-	crdTypeToNodeInfoMutex.Lock()
-	if eventType == Delete {
-		delete(CrdTypeToNodeInfo, crdType)
-	}
-
-	CrdTypeToNodeInfo[crdType] = NodeInfo{
+func NewNodeInfo(name string, parentHierarchy []string, children, links map[string]NodeHelperChild,
+	isSingleton bool, description string, deferredDelete bool,
+) NodeInfo {
+	return NodeInfo{
 		Name:            name,
 		ParentHierarchy: parentHierarchy,
 		Children:        children,
@@ -129,6 +125,34 @@ func ConstructMapCRDTypeToNode(eventType EventType, crdType, name string, parent
 		Description:     description,
 		DeferredDelete:  deferredDelete,
 	}
+}
+
+// CrdSpecUnchanged reports whether the cache already holds exactly this CRD spec.
+func CrdSpecUnchanged(crdType string, spec apiextensionsv1.CustomResourceDefinitionSpec) bool {
+	cached, ok := GetCrdTypeToSpec(crdType)
+	return ok && reflect.DeepEqual(cached, spec)
+}
+
+// CRDUnchanged reports whether the cache already holds exactly this node info and these REST URIs for
+// crdType, i.e. reconstructing them would change nothing and no route needs to be re-registered.
+func CRDUnchanged(crdType string, info NodeInfo, restSpec nexus.RestAPISpec) bool {
+	cachedInfo, ok := GetCRDTypeToNodeInfo(crdType)
+	if !ok || !reflect.DeepEqual(cachedInfo, info) {
+		return false
+	}
+	cachedURIs, ok := GetRestUris(crdType)
+	return ok && reflect.DeepEqual(cachedURIs, WithPatchAlias(restSpec.Uris))
+}
+
+func ConstructMapCRDTypeToNode(eventType EventType, crdType, name string, parentHierarchy []string,
+	children, links map[string]NodeHelperChild, isSingleton bool, description string, deferredDelete bool,
+) {
+	crdTypeToNodeInfoMutex.Lock()
+	if eventType == Delete {
+		delete(CrdTypeToNodeInfo, crdType)
+	}
+
+	CrdTypeToNodeInfo[crdType] = NewNodeInfo(name, parentHierarchy, children, links, isSingleton, description, deferredDelete)
 	crdTypeToNodeInfoMutex.Unlock()
 
 	// Push new CRD Type to chan - MUST be outside mutex to avoid deadlock

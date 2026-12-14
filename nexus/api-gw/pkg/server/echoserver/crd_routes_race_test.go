@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	"nexus-api-gw/pkg/config"
 	"nexus-api-gw/pkg/model"
@@ -182,4 +183,51 @@ func TestDebugAllHandlerConcurrentWithModelWriters(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestCoalesceStopSignalsAbsorbsABurst(t *testing.T) {
+	stopCh := make(chan struct{})
+	const senders = 50
+	sent := run(senders, func(int) { stopCh <- struct{}{} })
+
+	<-stopCh
+	coalesceStopSignals(stopCh, 100*time.Millisecond, 5*time.Second)
+
+	done := make(chan struct{})
+	go func() { sent(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("coalesceStopSignals returned before absorbing the whole burst")
+	}
+}
+
+func TestCoalesceStopSignalsReturnsAfterMaxDelayUnderAContinuousStream(t *testing.T) {
+	stopCh := make(chan struct{})
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			select {
+			case stopCh <- struct{}{}:
+				time.Sleep(5 * time.Millisecond)
+			case <-stop:
+				return
+			}
+		}
+	}()
+
+	start := time.Now()
+	coalesceStopSignals(stopCh, time.Second, 150*time.Millisecond)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("took %s, want it capped by the 150ms max delay", elapsed)
+	}
+}
+
+func TestCoalesceStopSignalsReturnsAfterQuietPeriod(t *testing.T) {
+	start := time.Now()
+	coalesceStopSignals(make(chan struct{}), 50*time.Millisecond, 5*time.Second)
+	if elapsed := time.Since(start); elapsed < 50*time.Millisecond || elapsed > time.Second {
+		t.Fatalf("took %s, want about the 50ms quiet period", elapsed)
+	}
 }

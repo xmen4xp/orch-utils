@@ -57,12 +57,14 @@ func (r *CustomResourceDefinitionReconciler) Reconcile(ctx context.Context, req 
 
 	log.Info().Msgf("Received CRD notification for Name %s Type %s\n", crd.Name, eventType)
 
+	specUnchanged := eventType == model.Upsert && model.CrdSpecUnchanged(req.NamespacedName.Name, crd.Spec)
+
 	// Get correct version
 	if err := r.ProcessCrdSpec(req.NamespacedName.Name, crd.Spec, eventType); err != nil {
 		log.Error().Msgf("Error Processing CRD spec %v\n", err)
 	}
 
-	if err := r.ProcessAnnotation(req.NamespacedName.Name, crd.Annotations, eventType); err != nil {
+	if err := r.ProcessAnnotation(req.NamespacedName.Name, crd.Annotations, eventType, specUnchanged); err != nil {
 		log.Error().Msgf("Error Processing CRD Annotation %v\n", err)
 	}
 

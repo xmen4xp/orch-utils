@@ -500,10 +500,38 @@ func timedRecreate() {
 	log.Info().Msgf("openapi Recreate #%d took %s (total %s)", n, d.Round(time.Millisecond), total.Round(time.Millisecond))
 }
 
+// A restart destroys and rebuilds every route, and each CRD reconcile that changes anything asks for one.
+// Bursts (api-gw starting up, many CRDs changing at once) are coalesced into a single restart: after the
+// first stop signal, further signals are absorbed until none has arrived for restartQuietPeriod, or
+// restartMaxDelay has passed since the first one. The restart replays every cached route, so nothing
+// recorded while waiting is lost.
+var (
+	restartQuietPeriod = 500 * time.Millisecond
+	restartMaxDelay    = 5 * time.Second
+)
+
+func coalesceStopSignals(stopCh <-chan struct{}, quiet, maxDelay time.Duration) {
+	quietTimer := time.NewTimer(quiet)
+	defer quietTimer.Stop()
+	maxTimer := time.NewTimer(maxDelay)
+	defer maxTimer.Stop()
+	for {
+		select {
+		case <-stopCh:
+			quietTimer.Reset(quiet)
+		case <-quietTimer.C:
+			return
+		case <-maxTimer.C:
+			return
+		}
+	}
+}
+
 func (s *EchoServer) NodeUpdateNotifications(stopCh chan struct{}) error {
 	for {
 		select {
 		case <-stopCh:
+			coalesceStopSignals(stopCh, restartQuietPeriod, restartMaxDelay)
 			return fmt.Errorf("stop signal received")
 		case nexusCRDURIs := <-model.RestURIChan:
 			log.Debug().Msgf("Rest route notification received for CRD: %s", nexusCRDURIs.CRDType)

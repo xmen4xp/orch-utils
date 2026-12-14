@@ -22,8 +22,12 @@ var (
 	log     = logging.GetLogger(appName)
 )
 
+// ProcessAnnotation records the CRD's Nexus annotation in the model and restarts the echo server so its
+// routes are rebuilt. specUnchanged says the CRD spec is identical to the one already cached. An upsert
+// that changes neither the spec nor the annotation (an informer resync or relist re-delivers every CRD
+// unchanged) is a no-op: restarting for it only drops every route and rebuilds them all.
 func (r *CustomResourceDefinitionReconciler) ProcessAnnotation(crdType string,
-	annotations map[string]string, eventType model.EventType,
+	annotations map[string]string, eventType model.EventType, specUnchanged bool,
 ) error {
 	n := model.NexusAnnotation{}
 
@@ -60,6 +64,13 @@ func (r *CustomResourceDefinitionReconciler) ProcessAnnotation(crdType string,
 	log.Debug().Msgf("New uris %v\n", newUris)
 
 	n.NexusRestAPIGen.Uris = append(n.NexusRestAPIGen.Uris, newUris...)
+
+	if eventType != model.Delete && specUnchanged &&
+		model.CRDUnchanged(crdType, model.NewNodeInfo(n.Name, n.Hierarchy, children, links, n.IsSingleton,
+			n.Description, n.DeferredDelete), n.NexusRestAPIGen) {
+		log.Debug().Msgf("CRD %s is unchanged, not restarting the echo server", crdType)
+		return nil
+	}
 
 	// It has stored the URI with the CRD type and CRD type with the Node Info.
 	model.ConstructMapURIToURIInfo(eventType, urisMap)
