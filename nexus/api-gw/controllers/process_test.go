@@ -80,3 +80,37 @@ func TestProcessAnnotationRestartsOnlyWhenTheCRDChanged(t *testing.T) {
 		t.Fatalf("delete: %d restarts requested, want 1", got)
 	}
 }
+
+// The child and link URIs are derived from maps. If they came out in a different order each time, an
+// unchanged CRD would look changed and restart the echo server on every resync.
+func TestProcessAnnotationIsStableForCRDsWithManyChildrenAndLinks(t *testing.T) {
+	t.Cleanup(func() { restarts(t, nil, model.Delete, false) })
+	children := map[string]model.NodeHelperChild{}
+	links := map[string]model.NodeHelperChild{}
+	for _, name := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
+		children["child"+name+".x.example.com"] = model.NodeHelperChild{FieldName: "child" + name, IsNamed: true}
+		links["link"+name+".x.example.com"] = model.NodeHelperChild{FieldName: "link" + name}
+	}
+	b, err := json.Marshal(model.NexusAnnotation{
+		Name:     "processtests.ProcessTest",
+		Children: children,
+		Links:    links,
+		NexusRestAPIGen: nexus.RestAPISpec{Uris: []nexus.RestURIs{{
+			Uri:     "/v1/processtests",
+			Methods: nexus.HTTPMethodsResponses{http.MethodGet: nexus.DefaultHTTPGETResponses},
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	annotations := map[string]string{"nexus": string(b)}
+
+	if got := restarts(t, annotations, model.Upsert, true); got != 1 {
+		t.Fatalf("first time: %d restarts requested, want 1", got)
+	}
+	for i := 0; i < 50; i++ {
+		if got := restarts(t, annotations, model.Upsert, true); got != 0 {
+			t.Fatalf("delivery %d of the identical CRD requested %d restarts, want 0", i, got)
+		}
+	}
+}

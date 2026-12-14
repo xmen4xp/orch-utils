@@ -7,6 +7,7 @@ package controllers
 
 import (
 	"net/http"
+	"sort"
 
 	"nexus-api-gw/pkg/model"
 
@@ -119,7 +120,15 @@ func ConstructNewURIs(n model.NexusAnnotation, urisMap map[string]model.RestURII
 func processChildOrLink(nodes map[string]model.NodeHelperChild, uri nexus.RestURIs,
 	urisMap map[string]model.RestURIInfo, newUris *[]nexus.RestURIs,
 ) {
-	for _, n := range nodes {
+	// Map iteration order is random; the URIs must come out in the same order every time, or an
+	// unchanged CRD looks changed (CRDUnchanged) and restarts the echo server.
+	names := make([]string, 0, len(nodes))
+	for name := range nodes {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		n := nodes[name]
 		uriPath := uri.Uri + "/" + n.FieldName
 		var t model.URIType
 		if n.IsNamed {
