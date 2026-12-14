@@ -66,11 +66,13 @@ func (r *CustomResourceDefinitionReconciler) ProcessAnnotation(crdType string,
 
 	n.NexusRestAPIGen.Uris = append(n.NexusRestAPIGen.Uris, newUris...)
 
-	if eventType != model.Delete && specUnchanged &&
-		model.CRDUnchanged(crdType, model.NewNodeInfo(n.Name, n.Hierarchy, children, links, n.IsSingleton,
+	if eventType != model.Delete && specUnchanged {
+		if model.CRDUnchanged(crdType, model.NewNodeInfo(n.Name, n.Hierarchy, children, links, n.IsSingleton,
 			n.Description, n.DeferredDelete), n.NexusRestAPIGen) {
-		log.Debug().Msgf("CRD %s is unchanged, not restarting the echo server", crdType)
-		return nil
+			log.Debug().Msgf("CRD %s is unchanged, not restarting the echo server", crdType)
+			return nil
+		}
+		log.Debug().Msgf("CRD %s: node info or REST URIs are new or changed", crdType)
 	}
 
 	// It has stored the URI with the CRD type and CRD type with the Node Info.

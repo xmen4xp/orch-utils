@@ -45,8 +45,14 @@ func buildComponentsForNode(components *openapi3.Components, info NodeInfo) {
 	jsonSpecSchema := openapi3.NewObjectSchema()
 	parseFields(jsonSpecSchema, specProps)
 
-	statusProps := info.Schema.Properties["status"].Properties
-	delete(statusProps, "nexus")
+	// info.Schema belongs to the caller (api-gw's CRD cache, read concurrently and compared to detect
+	// unchanged CRDs), so the nexus bookkeeping property is left out of a copy rather than deleted.
+	statusProps := make(map[string]apiextensionsv1.JSONSchemaProps)
+	for name, prop := range info.Schema.Properties["status"].Properties {
+		if name != "nexus" {
+			statusProps[name] = prop
+		}
+	}
 	jsonStatusSchema := openapi3.NewObjectSchema()
 	parseFields(jsonStatusSchema, statusProps)
 

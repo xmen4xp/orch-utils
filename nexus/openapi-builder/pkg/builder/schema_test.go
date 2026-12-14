@@ -190,3 +190,32 @@ func TestParseFields_NestedObjectAndArray(t *testing.T) {
 		t.Fatal("items.items schema missing")
 	}
 }
+
+func TestBuildComponentsForNode_DoesNotMutateTheCallersSchema(t *testing.T) {
+	schema := &apiextensionsv1.JSONSchemaProps{
+		Type: "object",
+		Properties: map[string]apiextensionsv1.JSONSchemaProps{
+			"spec": {Type: "object", Properties: map[string]apiextensionsv1.JSONSchemaProps{"name": {Type: "string"}}},
+			"status": {Type: "object", Properties: map[string]apiextensionsv1.JSONSchemaProps{
+				"nexus": {Type: "object"},
+				"state": {Type: "string"},
+			}},
+		},
+	}
+	c := newComponents()
+	buildComponentsForNode(c, NodeInfo{Name: "orgs.Org", Schema: schema})
+
+	if _, ok := schema.Properties["status"].Properties["nexus"]; !ok {
+		t.Error("buildComponentsForNode deleted status.nexus from the schema it was given")
+	}
+	status := c.Schemas[componentKey("orgs.Org", "Status")]
+	if status == nil || status.Value == nil {
+		t.Fatalf("no Status component emitted: %v", c.Schemas)
+	}
+	if _, ok := status.Value.Properties["nexus"]; ok {
+		t.Error("the emitted Status component still has the nexus property")
+	}
+	if _, ok := status.Value.Properties["state"]; !ok {
+		t.Error("the emitted Status component lost the state property")
+	}
+}

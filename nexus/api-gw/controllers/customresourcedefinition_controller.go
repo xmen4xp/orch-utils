@@ -58,6 +58,9 @@ func (r *CustomResourceDefinitionReconciler) Reconcile(ctx context.Context, req 
 	log.Info().Msgf("Received CRD notification for Name %s Type %s\n", crd.Name, eventType)
 
 	specUnchanged := eventType == model.Upsert && model.CrdSpecUnchanged(req.NamespacedName.Name, crd.Spec)
+	if eventType == model.Upsert && !specUnchanged {
+		log.Debug().Msgf("CRD %s: spec is new or changed", crd.Name)
+	}
 
 	// Get correct version
 	if err := r.ProcessCrdSpec(req.NamespacedName.Name, crd.Spec, eventType); err != nil {
