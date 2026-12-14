@@ -240,7 +240,7 @@ func KubePostHandler(c echo.Context) error {
 	if !ok {
 		return fmt.Errorf("context is not of type *NexusContext")
 	}
-	crdInfo := model.CrdTypeToNodeInfo[nc.CrdType]
+	crdInfo, _ := model.GetCRDTypeToNodeInfo(nc.CrdType)
 
 	body := &unstructured.Unstructured{}
 	if err := c.Bind(&body); err != nil {
@@ -282,7 +282,7 @@ func getObjectOrCreate(gvr schema.GroupVersionResource, hashedName string, body 
 		if kerrors.IsNotFound(err) {
 			if len(crdInfo.ParentHierarchy) > 0 {
 				parentCrdName := crdInfo.ParentHierarchy[len(crdInfo.ParentHierarchy)-1]
-				parentCrd := model.CrdTypeToNodeInfo[parentCrdName]
+				parentCrd, _ := model.GetCRDTypeToNodeInfo(parentCrdName)
 				if _, err := client.GetParent(parentCrdName, parentCrd, labels); err != nil {
 					log.Debug().Msgf("KubePostHandler: GetParent failed with error %+v", err)
 					return nil, err
@@ -337,7 +337,7 @@ func KubeDeleteHandler(c echo.Context) error {
 	if !ok {
 		return fmt.Errorf("context is not of type *NexusContext")
 	}
-	crdInfo := model.CrdTypeToNodeInfo[nc.CrdType]
+	crdInfo, _ := model.GetCRDTypeToNodeInfo(nc.CrdType)
 	gvr := schema.GroupVersionResource{
 		Group:    nc.GroupName,
 		Version:  "v1",

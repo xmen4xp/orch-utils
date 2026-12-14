@@ -207,14 +207,11 @@ func (s *EchoServer) RegisterNexusRoutes() {
 // server's bookkeeping do not skip routes on the new server.
 func (s *EchoServer) ReplayNexusCRDRoutes() {
 	count := 0
-	for crdType, uris := range model.CrdTypeToRestUris {
+	for crdType, uris := range model.GetAllCrdTypeToRestUris() {
 		// Drop the previous server's bookkeeping for this CRD so that the new
 		// server's Register() calls don't see "already registered" collisions.
 		model.GlobalRouteRegistry.UnregisterByCR(crdType, model.RouteSourceNexusCRD)
-		for _, u := range uris {
-			if httpCodesResponse, ok := u.Methods[http.MethodPut]; ok {
-				u.Methods[http.MethodPatch] = httpCodesResponse
-			}
+		for _, u := range model.WithPatchAlias(uris) {
 			registered, _ := s.RegisterRouter(u, crdType)
 			count += len(registered)
 		}
@@ -503,10 +500,38 @@ func timedRecreate() {
 	log.Info().Msgf("openapi Recreate #%d took %s (total %s)", n, d.Round(time.Millisecond), total.Round(time.Millisecond))
 }
 
+// A restart destroys and rebuilds every route, and each CRD reconcile that changes anything asks for one.
+// Bursts (api-gw starting up, many CRDs changing at once) are coalesced into a single restart: after the
+// first stop signal, further signals are absorbed until none has arrived for restartQuietPeriod, or
+// restartMaxDelay has passed since the first one. The restart replays every cached route, so nothing
+// recorded while waiting is lost.
+var (
+	restartQuietPeriod = 500 * time.Millisecond
+	restartMaxDelay    = 5 * time.Second
+)
+
+func coalesceStopSignals(stopCh <-chan struct{}, quiet, maxDelay time.Duration) {
+	quietTimer := time.NewTimer(quiet)
+	defer quietTimer.Stop()
+	maxTimer := time.NewTimer(maxDelay)
+	defer maxTimer.Stop()
+	for {
+		select {
+		case <-stopCh:
+			quietTimer.Reset(quiet)
+		case <-quietTimer.C:
+			return
+		case <-maxTimer.C:
+			return
+		}
+	}
+}
+
 func (s *EchoServer) NodeUpdateNotifications(stopCh chan struct{}) error {
 	for {
 		select {
 		case <-stopCh:
+			coalesceStopSignals(stopCh, restartQuietPeriod, restartMaxDelay)
 			return fmt.Errorf("stop signal received")
 		case nexusCRDURIs := <-model.RestURIChan:
 			log.Debug().Msgf("Rest route notification received for CRD: %s", nexusCRDURIs.CRDType)
@@ -514,10 +539,7 @@ func (s *EchoServer) NodeUpdateNotifications(stopCh chan struct{}) error {
 			var allRegisteredRoutes []model.RegisteredRoute
 			var allCollisions []model.CollisionInfo
 
-			for _, v := range nexusCRDURIs.RestURIs {
-				if httpCodesResponse, ok := v.Methods[http.MethodPut]; ok {
-					v.Methods[http.MethodPatch] = httpCodesResponse
-				}
+			for _, v := range model.WithPatchAlias(nexusCRDURIs.RestURIs) {
 				registered, collisions := s.RegisterRouter(v, nexusCRDURIs.CRDType)
 				allRegisteredRoutes = append(allRegisteredRoutes, registered...)
 				allCollisions = append(allCollisions, collisions...)

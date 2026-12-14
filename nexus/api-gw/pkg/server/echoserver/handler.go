@@ -89,8 +89,8 @@ func (s *EchoServer) GetHandler(c echo.Context) error {
 }
 
 func getCRDInfoAndName(nc *NexusContext) (string, model.NodeInfo, string, error) {
-	crdName := model.URIToCRDType[nc.NexusURI]
-	crdInfo := model.CrdTypeToNodeInfo[crdName]
+	crdName, _ := model.GetURIToCRDType(nc.NexusURI)
+	crdInfo, _ := model.GetCRDTypeToNodeInfo(crdName)
 	name := getNameFromRequest(nc, crdInfo)
 	if name == "" {
 		log.Error().Msgf("could not find required param: %s", crdInfo.Name)
@@ -395,8 +395,8 @@ func (s *EchoServer) ListHandler(c echo.Context) error {
 }
 
 func getCRDInfoAndLabels(nc *NexusContext) (string, model.NodeInfo, k8sLabels.Set) {
-	crdName := model.URIToCRDType[nc.NexusURI]
-	crdInfo := model.CrdTypeToNodeInfo[crdName]
+	crdName, _ := model.GetURIToCRDType(nc.NexusURI)
+	crdInfo, _ := model.GetCRDTypeToNodeInfo(crdName)
 	labels := make(k8sLabels.Set)
 	for k, v := range parseLabels(nc, crdInfo.ParentHierarchy) {
 		labels[k] = v
@@ -529,7 +529,7 @@ func isParentFound(nc *NexusContext, crdInfo model.NodeInfo, labels map[string]s
 ) error {
 	for _, parent := range crdInfo.ParentHierarchy {
 		// Get crdInfo from crdName.
-		crdInfo := model.CrdTypeToNodeInfo[parent]
+		crdInfo, _ := model.GetCRDTypeToNodeInfo(parent)
 		hashedName, gvr := getHashedNameAndGVR(parent, crdInfo, labels[parent], nc)
 		_, err := client.Client.Resource(gvr).Get(context.TODO(), hashedName, metav1.GetOptions{})
 		if err != nil {
@@ -771,7 +771,7 @@ func parseLabels(c echo.Context, parents []string) map[string]string {
 	}
 	labels := make(map[string]string)
 	for _, parent := range parents {
-		if c, ok := model.CrdTypeToNodeInfo[parent]; ok {
+		if c, ok := model.GetCRDTypeToNodeInfo(parent); ok {
 			// Priority 1a: URI params via PathParams alias
 			if alias := model.GetPathAliasForCanonical(nc.NexusURI, c.Name); alias != "" {
 				if v := nc.Param(alias); v != "" {
@@ -932,10 +932,10 @@ func DebugAllHandler(c echo.Context) error {
 	return c.JSON(http.StatusOK, map[string]interface{}{
 		"isNexusRuntimeEnabled":                   config.Cfg.EnableNexusRuntime,
 		"backendService":                          config.Cfg.BackendService,
-		"crdTypeToRestUris":                       model.CrdTypeToRestUris,
-		"uriToUriInfo":                            model.URIToURIInfo,
-		"crdTypeToNodeInfo":                       model.CrdTypeToNodeInfo,
-		"datamodelToDatamodelInfo":                model.DatamodelToDatamodelInfo,
+		"crdTypeToRestUris":                       model.GetAllCrdTypeToRestUris(),
+		"uriToUriInfo":                            model.GetAllURIToURIInfo(),
+		"crdTypeToNodeInfo":                       model.GetAllCrdTypeToNodeInfo(),
+		"datamodelToDatamodelInfo":                model.GetAllDatamodelInfo(),
 		"declarativePaths":                        declarative.ApisList,
 		"totalHttpServerRestarts":                 TotalHTTPServerRestartCounter,
 		"httpServerRestartsFromOpenApiSpecUpdate": HTTPServerRestartFromOpenAPISpecUpdateCounter,
