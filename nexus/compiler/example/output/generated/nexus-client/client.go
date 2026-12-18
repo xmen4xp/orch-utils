@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	types "k8s.io/apimachinery/pkg/types"
+	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/client-go/dynamic"
 	fakeDynamicClientset "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/rest"
@@ -147,6 +148,35 @@ func cacheStale(crdName string, destructive bool) bool {
 
 // childListPageSize bounds each server list made in place of a cold or unsubscribed cache.
 const childListPageSize = 500
+
+// isTransientError reports whether err is one that a retry can plausibly clear: a write conflict,
+// a server-side timeout, throttling, a 5xx, or a dropped connection. Everything else (NotFound,
+// Invalid, Forbidden, ...) fails the same way every time, so retrying it only delays the caller.
+func isTransientError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.IsConflict(err) || errors.IsServerTimeout(err) || errors.IsTooManyRequests(err) || errors.IsTimeout(err) {
+		return true
+	}
+	var status errors.APIStatus
+	if customerrors.As(err, &status) && status.Status().Code >= 500 {
+		return true
+	}
+	return utilnet.IsConnectionReset(err) || utilnet.IsConnectionRefused(err) || utilnet.IsProbableEOF(err)
+}
+
+// sleepCtx sleeps for d, or returns ctx.Err() as soon as ctx is done.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
 
 // HasSynced reports whether every type this process has subscribed to has synced (see
 // <Node>Chainer.HasSynced). It is false when nothing is subscribed, so a caller that forgot to
@@ -831,7 +861,9 @@ func (group *RootTsmV1) ForceReadRootByName(ctx context.Context, hashedName stri
 					return nil, err
 				}
 				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
+				if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+					return nil, sleepErr
+				}
 			} else if customerrors.Is(err, context.Canceled) {
 				logger.Errorf("[ForceReadRootByName]: %+v", err)
 				return nil, context.Canceled
@@ -1117,50 +1149,34 @@ func (group *RootTsmV1) UpdateRootByName(ctx context.Context,
 	var (
 		result *baseroottsmtanzuvmwarecomv1.Root
 	)
-	newCtx := context.TODO()
 	retryCount := 0
 	for {
 		result, err = group.client.baseClient.
 			RootTsmV1().
-			Roots().Patch(newCtx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
-		if err != nil {
-			logger.Errorf("[UpdateRootByName] Failed to patch Root %s with error: %+v", objToUpdate.GetName(), err)
-			if errors.IsTimeout(err) || customerrors.Is(err, context.DeadlineExceeded) {
-				logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
-				if retryCount == maxRetryCount {
-					logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
-					logger.Debugf("Trigger Root Delete: %s", objToUpdate.GetName())
-					delErr := group.DeleteRootByName(newCtx, objToUpdate.GetName())
-					if delErr != nil {
-						logger.Debugf("Error occur while deleting Root: %s", objToUpdate.GetName())
-						return nil, delErr
-					}
-					logger.Debugf("Root deleted: %s", objToUpdate.GetName())
-					return nil, err
-				}
-				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
-			} else if customerrors.Is(err, context.Canceled) {
-				logger.Errorf("[UpdateRootByName]: context canceled: %s", objToUpdate.GetName())
-				return nil, context.Canceled
-			} else {
-				logger.Errorf("[UpdateRootByName] Object: %s unexpected error: %+v", objToUpdate.GetName(), err)
-				logger.Debugf("Trigger Root Delete: %s", objToUpdate.GetName())
-				delErr := group.DeleteRootByName(newCtx, objToUpdate.GetName())
-				if delErr != nil {
-					logger.Debugf("Error occur while deleting Root: %+v", objToUpdate.GetName())
-					return nil, delErr
-				}
-				logger.Debugf("Root Deleted: %s", objToUpdate.GetName())
-				return nil, err
-			}
-		} else {
+			Roots().Patch(ctx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
+		if err == nil {
 			logger.Debugf("[UpdateRootByName] Patch Root Success :%s", objToUpdate.GetName())
 			if s, ok := subscriptionMap.Load("roots.root.tsm.tanzu.vmware.com"); ok {
 				logger.Debugf("[UpdateRootByName] %s stored in wr-cache", objToUpdate.GetName())
 				s.(subscription).WriteCacheObjects.Store(objToUpdate.GetName(), result)
 			}
 			break
+		}
+		logger.Errorf("[UpdateRootByName] Failed to patch Root %s with error: %+v", objToUpdate.GetName(), err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if !isTransientError(err) && !customerrors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
+		if retryCount == maxRetryCount {
+			logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
+			return nil, err
+		}
+		retryCount += 1
+		if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+			return nil, sleepErr
 		}
 	}
 	logger.Debugf("[UpdateRootByName] Executed Successfully %s", objToUpdate.GetName())
@@ -1745,7 +1761,9 @@ func (group *ConfigTsmV1) ForceReadConfigByName(ctx context.Context, hashedName 
 					return nil, err
 				}
 				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
+				if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+					return nil, sleepErr
+				}
 			} else if customerrors.Is(err, context.Canceled) {
 				logger.Errorf("[ForceReadConfigByName]: %+v", err)
 				return nil, context.Canceled
@@ -2563,50 +2581,34 @@ func (group *ConfigTsmV1) UpdateConfigByName(ctx context.Context,
 	var (
 		result *baseconfigtsmtanzuvmwarecomv1.Config
 	)
-	newCtx := context.TODO()
 	retryCount := 0
 	for {
 		result, err = group.client.baseClient.
 			ConfigTsmV1().
-			Configs().Patch(newCtx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
-		if err != nil {
-			logger.Errorf("[UpdateConfigByName] Failed to patch Config %s with error: %+v", objToUpdate.GetName(), err)
-			if errors.IsTimeout(err) || customerrors.Is(err, context.DeadlineExceeded) {
-				logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
-				if retryCount == maxRetryCount {
-					logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
-					logger.Debugf("Trigger Config Delete: %s", objToUpdate.GetName())
-					delErr := group.DeleteConfigByName(newCtx, objToUpdate.GetName())
-					if delErr != nil {
-						logger.Debugf("Error occur while deleting Config: %s", objToUpdate.GetName())
-						return nil, delErr
-					}
-					logger.Debugf("Config deleted: %s", objToUpdate.GetName())
-					return nil, err
-				}
-				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
-			} else if customerrors.Is(err, context.Canceled) {
-				logger.Errorf("[UpdateConfigByName]: context canceled: %s", objToUpdate.GetName())
-				return nil, context.Canceled
-			} else {
-				logger.Errorf("[UpdateConfigByName] Object: %s unexpected error: %+v", objToUpdate.GetName(), err)
-				logger.Debugf("Trigger Config Delete: %s", objToUpdate.GetName())
-				delErr := group.DeleteConfigByName(newCtx, objToUpdate.GetName())
-				if delErr != nil {
-					logger.Debugf("Error occur while deleting Config: %+v", objToUpdate.GetName())
-					return nil, delErr
-				}
-				logger.Debugf("Config Deleted: %s", objToUpdate.GetName())
-				return nil, err
-			}
-		} else {
+			Configs().Patch(ctx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
+		if err == nil {
 			logger.Debugf("[UpdateConfigByName] Patch Config Success :%s", objToUpdate.GetName())
 			if s, ok := subscriptionMap.Load("configs.config.tsm.tanzu.vmware.com"); ok {
 				logger.Debugf("[UpdateConfigByName] %s stored in wr-cache", objToUpdate.GetName())
 				s.(subscription).WriteCacheObjects.Store(objToUpdate.GetName(), result)
 			}
 			break
+		}
+		logger.Errorf("[UpdateConfigByName] Failed to patch Config %s with error: %+v", objToUpdate.GetName(), err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if !isTransientError(err) && !customerrors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
+		if retryCount == maxRetryCount {
+			logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
+			return nil, err
+		}
+		retryCount += 1
+		if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+			return nil, sleepErr
 		}
 	}
 	logger.Debugf("[UpdateConfigByName] Executed Successfully %s", objToUpdate.GetName())
@@ -4001,7 +4003,9 @@ func (group *ConfigTsmV1) ForceReadFooTypeABCByName(ctx context.Context, hashedN
 					return nil, err
 				}
 				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
+				if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+					return nil, sleepErr
+				}
 			} else if customerrors.Is(err, context.Canceled) {
 				logger.Errorf("[ForceReadFooTypeABCByName]: %+v", err)
 				return nil, context.Canceled
@@ -4376,50 +4380,34 @@ func (group *ConfigTsmV1) UpdateFooTypeABCByName(ctx context.Context,
 	var (
 		result *baseconfigtsmtanzuvmwarecomv1.FooTypeABC
 	)
-	newCtx := context.TODO()
 	retryCount := 0
 	for {
 		result, err = group.client.baseClient.
 			ConfigTsmV1().
-			FooTypeABCs().Patch(newCtx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
-		if err != nil {
-			logger.Errorf("[UpdateFooTypeABCByName] Failed to patch FooTypeABC %s with error: %+v", objToUpdate.GetName(), err)
-			if errors.IsTimeout(err) || customerrors.Is(err, context.DeadlineExceeded) {
-				logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
-				if retryCount == maxRetryCount {
-					logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
-					logger.Debugf("Trigger FooTypeABC Delete: %s", objToUpdate.GetName())
-					delErr := group.DeleteFooTypeABCByName(newCtx, objToUpdate.GetName())
-					if delErr != nil {
-						logger.Debugf("Error occur while deleting FooTypeABC: %s", objToUpdate.GetName())
-						return nil, delErr
-					}
-					logger.Debugf("FooTypeABC deleted: %s", objToUpdate.GetName())
-					return nil, err
-				}
-				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
-			} else if customerrors.Is(err, context.Canceled) {
-				logger.Errorf("[UpdateFooTypeABCByName]: context canceled: %s", objToUpdate.GetName())
-				return nil, context.Canceled
-			} else {
-				logger.Errorf("[UpdateFooTypeABCByName] Object: %s unexpected error: %+v", objToUpdate.GetName(), err)
-				logger.Debugf("Trigger FooTypeABC Delete: %s", objToUpdate.GetName())
-				delErr := group.DeleteFooTypeABCByName(newCtx, objToUpdate.GetName())
-				if delErr != nil {
-					logger.Debugf("Error occur while deleting FooTypeABC: %+v", objToUpdate.GetName())
-					return nil, delErr
-				}
-				logger.Debugf("FooTypeABC Deleted: %s", objToUpdate.GetName())
-				return nil, err
-			}
-		} else {
+			FooTypeABCs().Patch(ctx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
+		if err == nil {
 			logger.Debugf("[UpdateFooTypeABCByName] Patch FooTypeABC Success :%s", objToUpdate.GetName())
 			if s, ok := subscriptionMap.Load("footypeabcs.config.tsm.tanzu.vmware.com"); ok {
 				logger.Debugf("[UpdateFooTypeABCByName] %s stored in wr-cache", objToUpdate.GetName())
 				s.(subscription).WriteCacheObjects.Store(objToUpdate.GetName(), result)
 			}
 			break
+		}
+		logger.Errorf("[UpdateFooTypeABCByName] Failed to patch FooTypeABC %s with error: %+v", objToUpdate.GetName(), err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if !isTransientError(err) && !customerrors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
+		if retryCount == maxRetryCount {
+			logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
+			return nil, err
+		}
+		retryCount += 1
+		if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+			return nil, sleepErr
 		}
 	}
 	logger.Debugf("[UpdateFooTypeABCByName] Executed Successfully %s", objToUpdate.GetName())
@@ -4932,7 +4920,9 @@ func (group *ConfigTsmV1) ForceReadDomainByName(ctx context.Context, hashedName 
 					return nil, err
 				}
 				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
+				if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+					return nil, sleepErr
+				}
 			} else if customerrors.Is(err, context.Canceled) {
 				logger.Errorf("[ForceReadDomainByName]: %+v", err)
 				return nil, context.Canceled
@@ -5370,50 +5360,34 @@ func (group *ConfigTsmV1) UpdateDomainByName(ctx context.Context,
 	var (
 		result *baseconfigtsmtanzuvmwarecomv1.Domain
 	)
-	newCtx := context.TODO()
 	retryCount := 0
 	for {
 		result, err = group.client.baseClient.
 			ConfigTsmV1().
-			Domains().Patch(newCtx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
-		if err != nil {
-			logger.Errorf("[UpdateDomainByName] Failed to patch Domain %s with error: %+v", objToUpdate.GetName(), err)
-			if errors.IsTimeout(err) || customerrors.Is(err, context.DeadlineExceeded) {
-				logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
-				if retryCount == maxRetryCount {
-					logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
-					logger.Debugf("Trigger Domain Delete: %s", objToUpdate.GetName())
-					delErr := group.DeleteDomainByName(newCtx, objToUpdate.GetName())
-					if delErr != nil {
-						logger.Debugf("Error occur while deleting Domain: %s", objToUpdate.GetName())
-						return nil, delErr
-					}
-					logger.Debugf("Domain deleted: %s", objToUpdate.GetName())
-					return nil, err
-				}
-				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
-			} else if customerrors.Is(err, context.Canceled) {
-				logger.Errorf("[UpdateDomainByName]: context canceled: %s", objToUpdate.GetName())
-				return nil, context.Canceled
-			} else {
-				logger.Errorf("[UpdateDomainByName] Object: %s unexpected error: %+v", objToUpdate.GetName(), err)
-				logger.Debugf("Trigger Domain Delete: %s", objToUpdate.GetName())
-				delErr := group.DeleteDomainByName(newCtx, objToUpdate.GetName())
-				if delErr != nil {
-					logger.Debugf("Error occur while deleting Domain: %+v", objToUpdate.GetName())
-					return nil, delErr
-				}
-				logger.Debugf("Domain Deleted: %s", objToUpdate.GetName())
-				return nil, err
-			}
-		} else {
+			Domains().Patch(ctx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
+		if err == nil {
 			logger.Debugf("[UpdateDomainByName] Patch Domain Success :%s", objToUpdate.GetName())
 			if s, ok := subscriptionMap.Load("domains.config.tsm.tanzu.vmware.com"); ok {
 				logger.Debugf("[UpdateDomainByName] %s stored in wr-cache", objToUpdate.GetName())
 				s.(subscription).WriteCacheObjects.Store(objToUpdate.GetName(), result)
 			}
 			break
+		}
+		logger.Errorf("[UpdateDomainByName] Failed to patch Domain %s with error: %+v", objToUpdate.GetName(), err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if !isTransientError(err) && !customerrors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
+		if retryCount == maxRetryCount {
+			logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
+			return nil, err
+		}
+		retryCount += 1
+		if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+			return nil, sleepErr
 		}
 	}
 	logger.Debugf("[UpdateDomainByName] Executed Successfully %s", objToUpdate.GetName())
@@ -5926,7 +5900,9 @@ func (group *GnsTsmV1) ForceReadFooByName(ctx context.Context, hashedName string
 					return nil, err
 				}
 				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
+				if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+					return nil, sleepErr
+				}
 			} else if customerrors.Is(err, context.Canceled) {
 				logger.Errorf("[ForceReadFooByName]: %+v", err)
 				return nil, context.Canceled
@@ -6196,50 +6172,34 @@ func (group *GnsTsmV1) UpdateFooByName(ctx context.Context,
 	var (
 		result *basegnstsmtanzuvmwarecomv1.Foo
 	)
-	newCtx := context.TODO()
 	retryCount := 0
 	for {
 		result, err = group.client.baseClient.
 			GnsTsmV1().
-			Foos().Patch(newCtx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
-		if err != nil {
-			logger.Errorf("[UpdateFooByName] Failed to patch Foo %s with error: %+v", objToUpdate.GetName(), err)
-			if errors.IsTimeout(err) || customerrors.Is(err, context.DeadlineExceeded) {
-				logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
-				if retryCount == maxRetryCount {
-					logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
-					logger.Debugf("Trigger Foo Delete: %s", objToUpdate.GetName())
-					delErr := group.DeleteFooByName(newCtx, objToUpdate.GetName())
-					if delErr != nil {
-						logger.Debugf("Error occur while deleting Foo: %s", objToUpdate.GetName())
-						return nil, delErr
-					}
-					logger.Debugf("Foo deleted: %s", objToUpdate.GetName())
-					return nil, err
-				}
-				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
-			} else if customerrors.Is(err, context.Canceled) {
-				logger.Errorf("[UpdateFooByName]: context canceled: %s", objToUpdate.GetName())
-				return nil, context.Canceled
-			} else {
-				logger.Errorf("[UpdateFooByName] Object: %s unexpected error: %+v", objToUpdate.GetName(), err)
-				logger.Debugf("Trigger Foo Delete: %s", objToUpdate.GetName())
-				delErr := group.DeleteFooByName(newCtx, objToUpdate.GetName())
-				if delErr != nil {
-					logger.Debugf("Error occur while deleting Foo: %+v", objToUpdate.GetName())
-					return nil, delErr
-				}
-				logger.Debugf("Foo Deleted: %s", objToUpdate.GetName())
-				return nil, err
-			}
-		} else {
+			Foos().Patch(ctx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
+		if err == nil {
 			logger.Debugf("[UpdateFooByName] Patch Foo Success :%s", objToUpdate.GetName())
 			if s, ok := subscriptionMap.Load("foos.gns.tsm.tanzu.vmware.com"); ok {
 				logger.Debugf("[UpdateFooByName] %s stored in wr-cache", objToUpdate.GetName())
 				s.(subscription).WriteCacheObjects.Store(objToUpdate.GetName(), result)
 			}
 			break
+		}
+		logger.Errorf("[UpdateFooByName] Failed to patch Foo %s with error: %+v", objToUpdate.GetName(), err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if !isTransientError(err) && !customerrors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
+		if retryCount == maxRetryCount {
+			logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
+			return nil, err
+		}
+		retryCount += 1
+		if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+			return nil, sleepErr
 		}
 	}
 	logger.Debugf("[UpdateFooByName] Executed Successfully %s", objToUpdate.GetName())
@@ -6752,7 +6712,9 @@ func (group *GnsTsmV1) ForceReadGnsByName(ctx context.Context, hashedName string
 					return nil, err
 				}
 				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
+				if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+					return nil, sleepErr
+				}
 			} else if customerrors.Is(err, context.Canceled) {
 				logger.Errorf("[ForceReadGnsByName]: %+v", err)
 				return nil, context.Canceled
@@ -7411,7 +7373,7 @@ func (group *GnsTsmV1) SetGnsStateByName(ctx context.Context,
 	marshalledObj, _ := json.Marshal(&obj)
 	json.Unmarshal(marshalledObj, &mapInterface)
 
-	newCtx := context.TODO()
+	uid := objToUpdate.GetUID()
 	retryCount := 0
 	for {
 		_, err := group.client.DynamicClient.Resource(gvr).UpdateStatus(ctx, &unstructured.Unstructured{Object: mapInterface}, metav1.UpdateOptions{})
@@ -7420,21 +7382,43 @@ func (group *GnsTsmV1) SetGnsStateByName(ctx context.Context,
 			break
 		}
 
-		logger.Errorf("[SetGnsStateByName] Updating status for Gns node: %s failed with error %v. Retrying...", hashedName, err)
+		logger.Errorf("[SetGnsStateByName] Updating status for Gns node: %s failed with error %v", hashedName, err)
 
-		updatedObj, err := group.ForceReadGnsByName(newCtx, hashedName)
-		if err == nil {
+		if errors.IsNotFound(err) {
+			return nil, fmt.Errorf("[SetGnsStateByName] Gns node %s no longer exists: %w", hashedName, err)
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if !isTransientError(err) {
+			return nil, err
+		}
+		if retryCount >= maxRetryCount1SecSleep {
+			logger.Errorf("[SetGnsStateByName] Max retry exceeded for updating status for Gns node: %s", hashedName)
+			return nil, fmt.Errorf("[SetGnsStateByName] max retry exceeded for Gns node %s: %w", hashedName, err)
+		}
+		retryCount += 1
+
+		updatedObj, readErr := group.ForceReadGnsByName(ctx, hashedName)
+		if readErr != nil {
+			if errors.IsNotFound(readErr) {
+				return nil, fmt.Errorf("[SetGnsStateByName] Gns node %s no longer exists: %w", hashedName, readErr)
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+		} else if uid != "" && updatedObj.GetUID() != uid {
+			return nil, fmt.Errorf("[SetGnsStateByName] Gns node %s was deleted and recreated: %w", hashedName,
+				errors.NewNotFound(gvr.GroupResource(), hashedName))
+		} else {
 			obj.ObjectMeta = updatedObj.ObjectMeta
 			marshalledObj, _ := json.Marshal(&obj)
 			json.Unmarshal(marshalledObj, &mapInterface)
 		}
 
-		retryCount += 1
-		if retryCount == maxRetryCount1SecSleep {
-			logger.Fatalf("[SetGnsStateByName] Max retry exceeded for updating status for Gns node: %s", hashedName)
-			return nil, err
+		if sleepErr := sleepCtx(ctx, time.Second); sleepErr != nil {
+			return nil, sleepErr
 		}
-		time.Sleep(time.Second)
 	}
 
 	/*
@@ -7875,50 +7859,34 @@ func (group *GnsTsmV1) UpdateGnsByName(ctx context.Context,
 	var (
 		result *basegnstsmtanzuvmwarecomv1.Gns
 	)
-	newCtx := context.TODO()
 	retryCount := 0
 	for {
 		result, err = group.client.baseClient.
 			GnsTsmV1().
-			Gnses().Patch(newCtx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
-		if err != nil {
-			logger.Errorf("[UpdateGnsByName] Failed to patch Gns %s with error: %+v", objToUpdate.GetName(), err)
-			if errors.IsTimeout(err) || customerrors.Is(err, context.DeadlineExceeded) {
-				logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
-				if retryCount == maxRetryCount {
-					logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
-					logger.Debugf("Trigger Gns Delete: %s", objToUpdate.GetName())
-					delErr := group.DeleteGnsByName(newCtx, objToUpdate.GetName())
-					if delErr != nil {
-						logger.Debugf("Error occur while deleting Gns: %s", objToUpdate.GetName())
-						return nil, delErr
-					}
-					logger.Debugf("Gns deleted: %s", objToUpdate.GetName())
-					return nil, err
-				}
-				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
-			} else if customerrors.Is(err, context.Canceled) {
-				logger.Errorf("[UpdateGnsByName]: context canceled: %s", objToUpdate.GetName())
-				return nil, context.Canceled
-			} else {
-				logger.Errorf("[UpdateGnsByName] Object: %s unexpected error: %+v", objToUpdate.GetName(), err)
-				logger.Debugf("Trigger Gns Delete: %s", objToUpdate.GetName())
-				delErr := group.DeleteGnsByName(newCtx, objToUpdate.GetName())
-				if delErr != nil {
-					logger.Debugf("Error occur while deleting Gns: %+v", objToUpdate.GetName())
-					return nil, delErr
-				}
-				logger.Debugf("Gns Deleted: %s", objToUpdate.GetName())
-				return nil, err
-			}
-		} else {
+			Gnses().Patch(ctx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
+		if err == nil {
 			logger.Debugf("[UpdateGnsByName] Patch Gns Success :%s", objToUpdate.GetName())
 			if s, ok := subscriptionMap.Load("gnses.gns.tsm.tanzu.vmware.com"); ok {
 				logger.Debugf("[UpdateGnsByName] %s stored in wr-cache", objToUpdate.GetName())
 				s.(subscription).WriteCacheObjects.Store(objToUpdate.GetName(), result)
 			}
 			break
+		}
+		logger.Errorf("[UpdateGnsByName] Failed to patch Gns %s with error: %+v", objToUpdate.GetName(), err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if !isTransientError(err) && !customerrors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
+		if retryCount == maxRetryCount {
+			logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
+			return nil, err
+		}
+		retryCount += 1
+		if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+			return nil, sleepErr
 		}
 	}
 	logger.Debugf("[UpdateGnsByName] Executed Successfully %s", objToUpdate.GetName())
@@ -9478,7 +9446,9 @@ func (group *GnsTsmV1) ForceReadBarChildByName(ctx context.Context, hashedName s
 					return nil, err
 				}
 				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
+				if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+					return nil, sleepErr
+				}
 			} else if customerrors.Is(err, context.Canceled) {
 				logger.Errorf("[ForceReadBarChildByName]: %+v", err)
 				return nil, context.Canceled
@@ -9757,50 +9727,34 @@ func (group *GnsTsmV1) UpdateBarChildByName(ctx context.Context,
 	var (
 		result *basegnstsmtanzuvmwarecomv1.BarChild
 	)
-	newCtx := context.TODO()
 	retryCount := 0
 	for {
 		result, err = group.client.baseClient.
 			GnsTsmV1().
-			BarChilds().Patch(newCtx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
-		if err != nil {
-			logger.Errorf("[UpdateBarChildByName] Failed to patch BarChild %s with error: %+v", objToUpdate.GetName(), err)
-			if errors.IsTimeout(err) || customerrors.Is(err, context.DeadlineExceeded) {
-				logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
-				if retryCount == maxRetryCount {
-					logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
-					logger.Debugf("Trigger BarChild Delete: %s", objToUpdate.GetName())
-					delErr := group.DeleteBarChildByName(newCtx, objToUpdate.GetName())
-					if delErr != nil {
-						logger.Debugf("Error occur while deleting BarChild: %s", objToUpdate.GetName())
-						return nil, delErr
-					}
-					logger.Debugf("BarChild deleted: %s", objToUpdate.GetName())
-					return nil, err
-				}
-				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
-			} else if customerrors.Is(err, context.Canceled) {
-				logger.Errorf("[UpdateBarChildByName]: context canceled: %s", objToUpdate.GetName())
-				return nil, context.Canceled
-			} else {
-				logger.Errorf("[UpdateBarChildByName] Object: %s unexpected error: %+v", objToUpdate.GetName(), err)
-				logger.Debugf("Trigger BarChild Delete: %s", objToUpdate.GetName())
-				delErr := group.DeleteBarChildByName(newCtx, objToUpdate.GetName())
-				if delErr != nil {
-					logger.Debugf("Error occur while deleting BarChild: %+v", objToUpdate.GetName())
-					return nil, delErr
-				}
-				logger.Debugf("BarChild Deleted: %s", objToUpdate.GetName())
-				return nil, err
-			}
-		} else {
+			BarChilds().Patch(ctx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
+		if err == nil {
 			logger.Debugf("[UpdateBarChildByName] Patch BarChild Success :%s", objToUpdate.GetName())
 			if s, ok := subscriptionMap.Load("barchilds.gns.tsm.tanzu.vmware.com"); ok {
 				logger.Debugf("[UpdateBarChildByName] %s stored in wr-cache", objToUpdate.GetName())
 				s.(subscription).WriteCacheObjects.Store(objToUpdate.GetName(), result)
 			}
 			break
+		}
+		logger.Errorf("[UpdateBarChildByName] Failed to patch BarChild %s with error: %+v", objToUpdate.GetName(), err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if !isTransientError(err) && !customerrors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
+		if retryCount == maxRetryCount {
+			logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
+			return nil, err
+		}
+		retryCount += 1
+		if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+			return nil, sleepErr
 		}
 	}
 	logger.Debugf("[UpdateBarChildByName] Executed Successfully %s", objToUpdate.GetName())
@@ -10313,7 +10267,9 @@ func (group *GnsTsmV1) ForceReadIgnoreChildByName(ctx context.Context, hashedNam
 					return nil, err
 				}
 				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
+				if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+					return nil, sleepErr
+				}
 			} else if customerrors.Is(err, context.Canceled) {
 				logger.Errorf("[ForceReadIgnoreChildByName]: %+v", err)
 				return nil, context.Canceled
@@ -10583,50 +10539,34 @@ func (group *GnsTsmV1) UpdateIgnoreChildByName(ctx context.Context,
 	var (
 		result *basegnstsmtanzuvmwarecomv1.IgnoreChild
 	)
-	newCtx := context.TODO()
 	retryCount := 0
 	for {
 		result, err = group.client.baseClient.
 			GnsTsmV1().
-			IgnoreChilds().Patch(newCtx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
-		if err != nil {
-			logger.Errorf("[UpdateIgnoreChildByName] Failed to patch IgnoreChild %s with error: %+v", objToUpdate.GetName(), err)
-			if errors.IsTimeout(err) || customerrors.Is(err, context.DeadlineExceeded) {
-				logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
-				if retryCount == maxRetryCount {
-					logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
-					logger.Debugf("Trigger IgnoreChild Delete: %s", objToUpdate.GetName())
-					delErr := group.DeleteIgnoreChildByName(newCtx, objToUpdate.GetName())
-					if delErr != nil {
-						logger.Debugf("Error occur while deleting IgnoreChild: %s", objToUpdate.GetName())
-						return nil, delErr
-					}
-					logger.Debugf("IgnoreChild deleted: %s", objToUpdate.GetName())
-					return nil, err
-				}
-				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
-			} else if customerrors.Is(err, context.Canceled) {
-				logger.Errorf("[UpdateIgnoreChildByName]: context canceled: %s", objToUpdate.GetName())
-				return nil, context.Canceled
-			} else {
-				logger.Errorf("[UpdateIgnoreChildByName] Object: %s unexpected error: %+v", objToUpdate.GetName(), err)
-				logger.Debugf("Trigger IgnoreChild Delete: %s", objToUpdate.GetName())
-				delErr := group.DeleteIgnoreChildByName(newCtx, objToUpdate.GetName())
-				if delErr != nil {
-					logger.Debugf("Error occur while deleting IgnoreChild: %+v", objToUpdate.GetName())
-					return nil, delErr
-				}
-				logger.Debugf("IgnoreChild Deleted: %s", objToUpdate.GetName())
-				return nil, err
-			}
-		} else {
+			IgnoreChilds().Patch(ctx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
+		if err == nil {
 			logger.Debugf("[UpdateIgnoreChildByName] Patch IgnoreChild Success :%s", objToUpdate.GetName())
 			if s, ok := subscriptionMap.Load("ignorechilds.gns.tsm.tanzu.vmware.com"); ok {
 				logger.Debugf("[UpdateIgnoreChildByName] %s stored in wr-cache", objToUpdate.GetName())
 				s.(subscription).WriteCacheObjects.Store(objToUpdate.GetName(), result)
 			}
 			break
+		}
+		logger.Errorf("[UpdateIgnoreChildByName] Failed to patch IgnoreChild %s with error: %+v", objToUpdate.GetName(), err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if !isTransientError(err) && !customerrors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
+		if retryCount == maxRetryCount {
+			logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
+			return nil, err
+		}
+		retryCount += 1
+		if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+			return nil, sleepErr
 		}
 	}
 	logger.Debugf("[UpdateIgnoreChildByName] Executed Successfully %s", objToUpdate.GetName())
@@ -11139,7 +11079,9 @@ func (group *GnsTsmV1) ForceReadDnsByName(ctx context.Context, hashedName string
 					return nil, err
 				}
 				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
+				if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+					return nil, sleepErr
+				}
 			} else if customerrors.Is(err, context.Canceled) {
 				logger.Errorf("[ForceReadDnsByName]: %+v", err)
 				return nil, context.Canceled
@@ -11395,50 +11337,34 @@ func (group *GnsTsmV1) UpdateDnsByName(ctx context.Context,
 	var (
 		result *basegnstsmtanzuvmwarecomv1.Dns
 	)
-	newCtx := context.TODO()
 	retryCount := 0
 	for {
 		result, err = group.client.baseClient.
 			GnsTsmV1().
-			Dnses().Patch(newCtx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
-		if err != nil {
-			logger.Errorf("[UpdateDnsByName] Failed to patch Dns %s with error: %+v", objToUpdate.GetName(), err)
-			if errors.IsTimeout(err) || customerrors.Is(err, context.DeadlineExceeded) {
-				logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
-				if retryCount == maxRetryCount {
-					logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
-					logger.Debugf("Trigger Dns Delete: %s", objToUpdate.GetName())
-					delErr := group.DeleteDnsByName(newCtx, objToUpdate.GetName())
-					if delErr != nil {
-						logger.Debugf("Error occur while deleting Dns: %s", objToUpdate.GetName())
-						return nil, delErr
-					}
-					logger.Debugf("Dns deleted: %s", objToUpdate.GetName())
-					return nil, err
-				}
-				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
-			} else if customerrors.Is(err, context.Canceled) {
-				logger.Errorf("[UpdateDnsByName]: context canceled: %s", objToUpdate.GetName())
-				return nil, context.Canceled
-			} else {
-				logger.Errorf("[UpdateDnsByName] Object: %s unexpected error: %+v", objToUpdate.GetName(), err)
-				logger.Debugf("Trigger Dns Delete: %s", objToUpdate.GetName())
-				delErr := group.DeleteDnsByName(newCtx, objToUpdate.GetName())
-				if delErr != nil {
-					logger.Debugf("Error occur while deleting Dns: %+v", objToUpdate.GetName())
-					return nil, delErr
-				}
-				logger.Debugf("Dns Deleted: %s", objToUpdate.GetName())
-				return nil, err
-			}
-		} else {
+			Dnses().Patch(ctx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
+		if err == nil {
 			logger.Debugf("[UpdateDnsByName] Patch Dns Success :%s", objToUpdate.GetName())
 			if s, ok := subscriptionMap.Load("dnses.gns.tsm.tanzu.vmware.com"); ok {
 				logger.Debugf("[UpdateDnsByName] %s stored in wr-cache", objToUpdate.GetName())
 				s.(subscription).WriteCacheObjects.Store(objToUpdate.GetName(), result)
 			}
 			break
+		}
+		logger.Errorf("[UpdateDnsByName] Failed to patch Dns %s with error: %+v", objToUpdate.GetName(), err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if !isTransientError(err) && !customerrors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
+		if retryCount == maxRetryCount {
+			logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
+			return nil, err
+		}
+		retryCount += 1
+		if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+			return nil, sleepErr
 		}
 	}
 	logger.Debugf("[UpdateDnsByName] Executed Successfully %s", objToUpdate.GetName())
@@ -11951,7 +11877,9 @@ func (group *OptionalparentpathparamTsmV1) ForceReadOptionalParentPathParamByNam
 					return nil, err
 				}
 				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
+				if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+					return nil, sleepErr
+				}
 			} else if customerrors.Is(err, context.Canceled) {
 				logger.Errorf("[ForceReadOptionalParentPathParamByName]: %+v", err)
 				return nil, context.Canceled
@@ -12198,50 +12126,34 @@ func (group *OptionalparentpathparamTsmV1) UpdateOptionalParentPathParamByName(c
 	var (
 		result *baseoptionalparentpathparamtsmtanzuvmwarecomv1.OptionalParentPathParam
 	)
-	newCtx := context.TODO()
 	retryCount := 0
 	for {
 		result, err = group.client.baseClient.
 			OptionalparentpathparamTsmV1().
-			OptionalParentPathParams().Patch(newCtx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
-		if err != nil {
-			logger.Errorf("[UpdateOptionalParentPathParamByName] Failed to patch OptionalParentPathParam %s with error: %+v", objToUpdate.GetName(), err)
-			if errors.IsTimeout(err) || customerrors.Is(err, context.DeadlineExceeded) {
-				logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
-				if retryCount == maxRetryCount {
-					logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
-					logger.Debugf("Trigger OptionalParentPathParam Delete: %s", objToUpdate.GetName())
-					delErr := group.DeleteOptionalParentPathParamByName(newCtx, objToUpdate.GetName())
-					if delErr != nil {
-						logger.Debugf("Error occur while deleting OptionalParentPathParam: %s", objToUpdate.GetName())
-						return nil, delErr
-					}
-					logger.Debugf("OptionalParentPathParam deleted: %s", objToUpdate.GetName())
-					return nil, err
-				}
-				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
-			} else if customerrors.Is(err, context.Canceled) {
-				logger.Errorf("[UpdateOptionalParentPathParamByName]: context canceled: %s", objToUpdate.GetName())
-				return nil, context.Canceled
-			} else {
-				logger.Errorf("[UpdateOptionalParentPathParamByName] Object: %s unexpected error: %+v", objToUpdate.GetName(), err)
-				logger.Debugf("Trigger OptionalParentPathParam Delete: %s", objToUpdate.GetName())
-				delErr := group.DeleteOptionalParentPathParamByName(newCtx, objToUpdate.GetName())
-				if delErr != nil {
-					logger.Debugf("Error occur while deleting OptionalParentPathParam: %+v", objToUpdate.GetName())
-					return nil, delErr
-				}
-				logger.Debugf("OptionalParentPathParam Deleted: %s", objToUpdate.GetName())
-				return nil, err
-			}
-		} else {
+			OptionalParentPathParams().Patch(ctx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
+		if err == nil {
 			logger.Debugf("[UpdateOptionalParentPathParamByName] Patch OptionalParentPathParam Success :%s", objToUpdate.GetName())
 			if s, ok := subscriptionMap.Load("optionalparentpathparams.optionalparentpathparam.tsm.tanzu.vmware.com"); ok {
 				logger.Debugf("[UpdateOptionalParentPathParamByName] %s stored in wr-cache", objToUpdate.GetName())
 				s.(subscription).WriteCacheObjects.Store(objToUpdate.GetName(), result)
 			}
 			break
+		}
+		logger.Errorf("[UpdateOptionalParentPathParamByName] Failed to patch OptionalParentPathParam %s with error: %+v", objToUpdate.GetName(), err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if !isTransientError(err) && !customerrors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
+		if retryCount == maxRetryCount {
+			logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
+			return nil, err
+		}
+		retryCount += 1
+		if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+			return nil, sleepErr
 		}
 	}
 	logger.Debugf("[UpdateOptionalParentPathParamByName] Executed Successfully %s", objToUpdate.GetName())
@@ -12754,7 +12666,9 @@ func (group *ServicegroupTsmV1) ForceReadSvcGroupByName(ctx context.Context, has
 					return nil, err
 				}
 				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
+				if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+					return nil, sleepErr
+				}
 			} else if customerrors.Is(err, context.Canceled) {
 				logger.Errorf("[ForceReadSvcGroupByName]: %+v", err)
 				return nil, context.Canceled
@@ -13066,50 +12980,34 @@ func (group *ServicegroupTsmV1) UpdateSvcGroupByName(ctx context.Context,
 	var (
 		result *baseservicegrouptsmtanzuvmwarecomv1.SvcGroup
 	)
-	newCtx := context.TODO()
 	retryCount := 0
 	for {
 		result, err = group.client.baseClient.
 			ServicegroupTsmV1().
-			SvcGroups().Patch(newCtx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
-		if err != nil {
-			logger.Errorf("[UpdateSvcGroupByName] Failed to patch SvcGroup %s with error: %+v", objToUpdate.GetName(), err)
-			if errors.IsTimeout(err) || customerrors.Is(err, context.DeadlineExceeded) {
-				logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
-				if retryCount == maxRetryCount {
-					logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
-					logger.Debugf("Trigger SvcGroup Delete: %s", objToUpdate.GetName())
-					delErr := group.DeleteSvcGroupByName(newCtx, objToUpdate.GetName())
-					if delErr != nil {
-						logger.Debugf("Error occur while deleting SvcGroup: %s", objToUpdate.GetName())
-						return nil, delErr
-					}
-					logger.Debugf("SvcGroup deleted: %s", objToUpdate.GetName())
-					return nil, err
-				}
-				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
-			} else if customerrors.Is(err, context.Canceled) {
-				logger.Errorf("[UpdateSvcGroupByName]: context canceled: %s", objToUpdate.GetName())
-				return nil, context.Canceled
-			} else {
-				logger.Errorf("[UpdateSvcGroupByName] Object: %s unexpected error: %+v", objToUpdate.GetName(), err)
-				logger.Debugf("Trigger SvcGroup Delete: %s", objToUpdate.GetName())
-				delErr := group.DeleteSvcGroupByName(newCtx, objToUpdate.GetName())
-				if delErr != nil {
-					logger.Debugf("Error occur while deleting SvcGroup: %+v", objToUpdate.GetName())
-					return nil, delErr
-				}
-				logger.Debugf("SvcGroup Deleted: %s", objToUpdate.GetName())
-				return nil, err
-			}
-		} else {
+			SvcGroups().Patch(ctx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
+		if err == nil {
 			logger.Debugf("[UpdateSvcGroupByName] Patch SvcGroup Success :%s", objToUpdate.GetName())
 			if s, ok := subscriptionMap.Load("svcgroups.servicegroup.tsm.tanzu.vmware.com"); ok {
 				logger.Debugf("[UpdateSvcGroupByName] %s stored in wr-cache", objToUpdate.GetName())
 				s.(subscription).WriteCacheObjects.Store(objToUpdate.GetName(), result)
 			}
 			break
+		}
+		logger.Errorf("[UpdateSvcGroupByName] Failed to patch SvcGroup %s with error: %+v", objToUpdate.GetName(), err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if !isTransientError(err) && !customerrors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
+		if retryCount == maxRetryCount {
+			logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
+			return nil, err
+		}
+		retryCount += 1
+		if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+			return nil, sleepErr
 		}
 	}
 	logger.Debugf("[UpdateSvcGroupByName] Executed Successfully %s", objToUpdate.GetName())
@@ -13622,7 +13520,9 @@ func (group *ServicegroupTsmV1) ForceReadSvcGroupLinkInfoByName(ctx context.Cont
 					return nil, err
 				}
 				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
+				if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+					return nil, sleepErr
+				}
 			} else if customerrors.Is(err, context.Canceled) {
 				logger.Errorf("[ForceReadSvcGroupLinkInfoByName]: %+v", err)
 				return nil, context.Canceled
@@ -13955,50 +13855,34 @@ func (group *ServicegroupTsmV1) UpdateSvcGroupLinkInfoByName(ctx context.Context
 	var (
 		result *baseservicegrouptsmtanzuvmwarecomv1.SvcGroupLinkInfo
 	)
-	newCtx := context.TODO()
 	retryCount := 0
 	for {
 		result, err = group.client.baseClient.
 			ServicegroupTsmV1().
-			SvcGroupLinkInfos().Patch(newCtx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
-		if err != nil {
-			logger.Errorf("[UpdateSvcGroupLinkInfoByName] Failed to patch SvcGroupLinkInfo %s with error: %+v", objToUpdate.GetName(), err)
-			if errors.IsTimeout(err) || customerrors.Is(err, context.DeadlineExceeded) {
-				logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
-				if retryCount == maxRetryCount {
-					logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
-					logger.Debugf("Trigger SvcGroupLinkInfo Delete: %s", objToUpdate.GetName())
-					delErr := group.DeleteSvcGroupLinkInfoByName(newCtx, objToUpdate.GetName())
-					if delErr != nil {
-						logger.Debugf("Error occur while deleting SvcGroupLinkInfo: %s", objToUpdate.GetName())
-						return nil, delErr
-					}
-					logger.Debugf("SvcGroupLinkInfo deleted: %s", objToUpdate.GetName())
-					return nil, err
-				}
-				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
-			} else if customerrors.Is(err, context.Canceled) {
-				logger.Errorf("[UpdateSvcGroupLinkInfoByName]: context canceled: %s", objToUpdate.GetName())
-				return nil, context.Canceled
-			} else {
-				logger.Errorf("[UpdateSvcGroupLinkInfoByName] Object: %s unexpected error: %+v", objToUpdate.GetName(), err)
-				logger.Debugf("Trigger SvcGroupLinkInfo Delete: %s", objToUpdate.GetName())
-				delErr := group.DeleteSvcGroupLinkInfoByName(newCtx, objToUpdate.GetName())
-				if delErr != nil {
-					logger.Debugf("Error occur while deleting SvcGroupLinkInfo: %+v", objToUpdate.GetName())
-					return nil, delErr
-				}
-				logger.Debugf("SvcGroupLinkInfo Deleted: %s", objToUpdate.GetName())
-				return nil, err
-			}
-		} else {
+			SvcGroupLinkInfos().Patch(ctx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
+		if err == nil {
 			logger.Debugf("[UpdateSvcGroupLinkInfoByName] Patch SvcGroupLinkInfo Success :%s", objToUpdate.GetName())
 			if s, ok := subscriptionMap.Load("svcgrouplinkinfos.servicegroup.tsm.tanzu.vmware.com"); ok {
 				logger.Debugf("[UpdateSvcGroupLinkInfoByName] %s stored in wr-cache", objToUpdate.GetName())
 				s.(subscription).WriteCacheObjects.Store(objToUpdate.GetName(), result)
 			}
 			break
+		}
+		logger.Errorf("[UpdateSvcGroupLinkInfoByName] Failed to patch SvcGroupLinkInfo %s with error: %+v", objToUpdate.GetName(), err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if !isTransientError(err) && !customerrors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
+		if retryCount == maxRetryCount {
+			logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
+			return nil, err
+		}
+		retryCount += 1
+		if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+			return nil, sleepErr
 		}
 	}
 	logger.Debugf("[UpdateSvcGroupLinkInfoByName] Executed Successfully %s", objToUpdate.GetName())
@@ -14511,7 +14395,9 @@ func (group *PolicypkgTsmV1) ForceReadAccessControlPolicyByName(ctx context.Cont
 					return nil, err
 				}
 				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
+				if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+					return nil, sleepErr
+				}
 			} else if customerrors.Is(err, context.Canceled) {
 				logger.Errorf("[ForceReadAccessControlPolicyByName]: %+v", err)
 				return nil, context.Canceled
@@ -14822,50 +14708,34 @@ func (group *PolicypkgTsmV1) UpdateAccessControlPolicyByName(ctx context.Context
 	var (
 		result *basepolicypkgtsmtanzuvmwarecomv1.AccessControlPolicy
 	)
-	newCtx := context.TODO()
 	retryCount := 0
 	for {
 		result, err = group.client.baseClient.
 			PolicypkgTsmV1().
-			AccessControlPolicies().Patch(newCtx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
-		if err != nil {
-			logger.Errorf("[UpdateAccessControlPolicyByName] Failed to patch AccessControlPolicy %s with error: %+v", objToUpdate.GetName(), err)
-			if errors.IsTimeout(err) || customerrors.Is(err, context.DeadlineExceeded) {
-				logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
-				if retryCount == maxRetryCount {
-					logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
-					logger.Debugf("Trigger AccessControlPolicy Delete: %s", objToUpdate.GetName())
-					delErr := group.DeleteAccessControlPolicyByName(newCtx, objToUpdate.GetName())
-					if delErr != nil {
-						logger.Debugf("Error occur while deleting AccessControlPolicy: %s", objToUpdate.GetName())
-						return nil, delErr
-					}
-					logger.Debugf("AccessControlPolicy deleted: %s", objToUpdate.GetName())
-					return nil, err
-				}
-				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
-			} else if customerrors.Is(err, context.Canceled) {
-				logger.Errorf("[UpdateAccessControlPolicyByName]: context canceled: %s", objToUpdate.GetName())
-				return nil, context.Canceled
-			} else {
-				logger.Errorf("[UpdateAccessControlPolicyByName] Object: %s unexpected error: %+v", objToUpdate.GetName(), err)
-				logger.Debugf("Trigger AccessControlPolicy Delete: %s", objToUpdate.GetName())
-				delErr := group.DeleteAccessControlPolicyByName(newCtx, objToUpdate.GetName())
-				if delErr != nil {
-					logger.Debugf("Error occur while deleting AccessControlPolicy: %+v", objToUpdate.GetName())
-					return nil, delErr
-				}
-				logger.Debugf("AccessControlPolicy Deleted: %s", objToUpdate.GetName())
-				return nil, err
-			}
-		} else {
+			AccessControlPolicies().Patch(ctx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
+		if err == nil {
 			logger.Debugf("[UpdateAccessControlPolicyByName] Patch AccessControlPolicy Success :%s", objToUpdate.GetName())
 			if s, ok := subscriptionMap.Load("accesscontrolpolicies.policypkg.tsm.tanzu.vmware.com"); ok {
 				logger.Debugf("[UpdateAccessControlPolicyByName] %s stored in wr-cache", objToUpdate.GetName())
 				s.(subscription).WriteCacheObjects.Store(objToUpdate.GetName(), result)
 			}
 			break
+		}
+		logger.Errorf("[UpdateAccessControlPolicyByName] Failed to patch AccessControlPolicy %s with error: %+v", objToUpdate.GetName(), err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if !isTransientError(err) && !customerrors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
+		if retryCount == maxRetryCount {
+			logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
+			return nil, err
+		}
+		retryCount += 1
+		if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+			return nil, sleepErr
 		}
 	}
 	logger.Debugf("[UpdateAccessControlPolicyByName] Executed Successfully %s", objToUpdate.GetName())
@@ -15595,7 +15465,9 @@ func (group *PolicypkgTsmV1) ForceReadACPConfigByName(ctx context.Context, hashe
 					return nil, err
 				}
 				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
+				if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+					return nil, sleepErr
+				}
 			} else if customerrors.Is(err, context.Canceled) {
 				logger.Errorf("[ForceReadACPConfigByName]: %+v", err)
 				return nil, context.Canceled
@@ -15814,7 +15686,7 @@ func (group *PolicypkgTsmV1) SetACPConfigStatusByName(ctx context.Context,
 	marshalledObj, _ := json.Marshal(&obj)
 	json.Unmarshal(marshalledObj, &mapInterface)
 
-	newCtx := context.TODO()
+	uid := objToUpdate.GetUID()
 	retryCount := 0
 	for {
 		_, err := group.client.DynamicClient.Resource(gvr).UpdateStatus(ctx, &unstructured.Unstructured{Object: mapInterface}, metav1.UpdateOptions{})
@@ -15823,21 +15695,43 @@ func (group *PolicypkgTsmV1) SetACPConfigStatusByName(ctx context.Context,
 			break
 		}
 
-		logger.Errorf("[SetACPConfigStatusByName] Updating status for ACPConfig node: %s failed with error %v. Retrying...", hashedName, err)
+		logger.Errorf("[SetACPConfigStatusByName] Updating status for ACPConfig node: %s failed with error %v", hashedName, err)
 
-		updatedObj, err := group.ForceReadACPConfigByName(newCtx, hashedName)
-		if err == nil {
+		if errors.IsNotFound(err) {
+			return nil, fmt.Errorf("[SetACPConfigStatusByName] ACPConfig node %s no longer exists: %w", hashedName, err)
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if !isTransientError(err) {
+			return nil, err
+		}
+		if retryCount >= maxRetryCount1SecSleep {
+			logger.Errorf("[SetACPConfigStatusByName] Max retry exceeded for updating status for ACPConfig node: %s", hashedName)
+			return nil, fmt.Errorf("[SetACPConfigStatusByName] max retry exceeded for ACPConfig node %s: %w", hashedName, err)
+		}
+		retryCount += 1
+
+		updatedObj, readErr := group.ForceReadACPConfigByName(ctx, hashedName)
+		if readErr != nil {
+			if errors.IsNotFound(readErr) {
+				return nil, fmt.Errorf("[SetACPConfigStatusByName] ACPConfig node %s no longer exists: %w", hashedName, readErr)
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+		} else if uid != "" && updatedObj.GetUID() != uid {
+			return nil, fmt.Errorf("[SetACPConfigStatusByName] ACPConfig node %s was deleted and recreated: %w", hashedName,
+				errors.NewNotFound(gvr.GroupResource(), hashedName))
+		} else {
 			obj.ObjectMeta = updatedObj.ObjectMeta
 			marshalledObj, _ := json.Marshal(&obj)
 			json.Unmarshal(marshalledObj, &mapInterface)
 		}
 
-		retryCount += 1
-		if retryCount == maxRetryCount1SecSleep {
-			logger.Fatalf("[SetACPConfigStatusByName] Max retry exceeded for updating status for ACPConfig node: %s", hashedName)
-			return nil, err
+		if sleepErr := sleepCtx(ctx, time.Second); sleepErr != nil {
+			return nil, sleepErr
 		}
-		time.Sleep(time.Second)
 	}
 
 	/*
@@ -16047,50 +15941,34 @@ func (group *PolicypkgTsmV1) UpdateACPConfigByName(ctx context.Context,
 	var (
 		result *basepolicypkgtsmtanzuvmwarecomv1.ACPConfig
 	)
-	newCtx := context.TODO()
 	retryCount := 0
 	for {
 		result, err = group.client.baseClient.
 			PolicypkgTsmV1().
-			ACPConfigs().Patch(newCtx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
-		if err != nil {
-			logger.Errorf("[UpdateACPConfigByName] Failed to patch ACPConfig %s with error: %+v", objToUpdate.GetName(), err)
-			if errors.IsTimeout(err) || customerrors.Is(err, context.DeadlineExceeded) {
-				logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
-				if retryCount == maxRetryCount {
-					logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
-					logger.Debugf("Trigger ACPConfig Delete: %s", objToUpdate.GetName())
-					delErr := group.DeleteACPConfigByName(newCtx, objToUpdate.GetName())
-					if delErr != nil {
-						logger.Debugf("Error occur while deleting ACPConfig: %s", objToUpdate.GetName())
-						return nil, delErr
-					}
-					logger.Debugf("ACPConfig deleted: %s", objToUpdate.GetName())
-					return nil, err
-				}
-				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
-			} else if customerrors.Is(err, context.Canceled) {
-				logger.Errorf("[UpdateACPConfigByName]: context canceled: %s", objToUpdate.GetName())
-				return nil, context.Canceled
-			} else {
-				logger.Errorf("[UpdateACPConfigByName] Object: %s unexpected error: %+v", objToUpdate.GetName(), err)
-				logger.Debugf("Trigger ACPConfig Delete: %s", objToUpdate.GetName())
-				delErr := group.DeleteACPConfigByName(newCtx, objToUpdate.GetName())
-				if delErr != nil {
-					logger.Debugf("Error occur while deleting ACPConfig: %+v", objToUpdate.GetName())
-					return nil, delErr
-				}
-				logger.Debugf("ACPConfig Deleted: %s", objToUpdate.GetName())
-				return nil, err
-			}
-		} else {
+			ACPConfigs().Patch(ctx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
+		if err == nil {
 			logger.Debugf("[UpdateACPConfigByName] Patch ACPConfig Success :%s", objToUpdate.GetName())
 			if s, ok := subscriptionMap.Load("acpconfigs.policypkg.tsm.tanzu.vmware.com"); ok {
 				logger.Debugf("[UpdateACPConfigByName] %s stored in wr-cache", objToUpdate.GetName())
 				s.(subscription).WriteCacheObjects.Store(objToUpdate.GetName(), result)
 			}
 			break
+		}
+		logger.Errorf("[UpdateACPConfigByName] Failed to patch ACPConfig %s with error: %+v", objToUpdate.GetName(), err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if !isTransientError(err) && !customerrors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
+		if retryCount == maxRetryCount {
+			logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
+			return nil, err
+		}
+		retryCount += 1
+		if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+			return nil, sleepErr
 		}
 	}
 	logger.Debugf("[UpdateACPConfigByName] Executed Successfully %s", objToUpdate.GetName())
@@ -16800,7 +16678,9 @@ func (group *PolicypkgTsmV1) ForceReadVMpolicyByName(ctx context.Context, hashed
 					return nil, err
 				}
 				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
+				if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+					return nil, sleepErr
+				}
 			} else if customerrors.Is(err, context.Canceled) {
 				logger.Errorf("[ForceReadVMpolicyByName]: %+v", err)
 				return nil, context.Canceled
@@ -17047,50 +16927,34 @@ func (group *PolicypkgTsmV1) UpdateVMpolicyByName(ctx context.Context,
 	var (
 		result *basepolicypkgtsmtanzuvmwarecomv1.VMpolicy
 	)
-	newCtx := context.TODO()
 	retryCount := 0
 	for {
 		result, err = group.client.baseClient.
 			PolicypkgTsmV1().
-			VMpolicies().Patch(newCtx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
-		if err != nil {
-			logger.Errorf("[UpdateVMpolicyByName] Failed to patch VMpolicy %s with error: %+v", objToUpdate.GetName(), err)
-			if errors.IsTimeout(err) || customerrors.Is(err, context.DeadlineExceeded) {
-				logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
-				if retryCount == maxRetryCount {
-					logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
-					logger.Debugf("Trigger VMpolicy Delete: %s", objToUpdate.GetName())
-					delErr := group.DeleteVMpolicyByName(newCtx, objToUpdate.GetName())
-					if delErr != nil {
-						logger.Debugf("Error occur while deleting VMpolicy: %s", objToUpdate.GetName())
-						return nil, delErr
-					}
-					logger.Debugf("VMpolicy deleted: %s", objToUpdate.GetName())
-					return nil, err
-				}
-				retryCount += 1
-				time.Sleep(sleepTime * time.Second)
-			} else if customerrors.Is(err, context.Canceled) {
-				logger.Errorf("[UpdateVMpolicyByName]: context canceled: %s", objToUpdate.GetName())
-				return nil, context.Canceled
-			} else {
-				logger.Errorf("[UpdateVMpolicyByName] Object: %s unexpected error: %+v", objToUpdate.GetName(), err)
-				logger.Debugf("Trigger VMpolicy Delete: %s", objToUpdate.GetName())
-				delErr := group.DeleteVMpolicyByName(newCtx, objToUpdate.GetName())
-				if delErr != nil {
-					logger.Debugf("Error occur while deleting VMpolicy: %+v", objToUpdate.GetName())
-					return nil, delErr
-				}
-				logger.Debugf("VMpolicy Deleted: %s", objToUpdate.GetName())
-				return nil, err
-			}
-		} else {
+			VMpolicies().Patch(ctx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
+		if err == nil {
 			logger.Debugf("[UpdateVMpolicyByName] Patch VMpolicy Success :%s", objToUpdate.GetName())
 			if s, ok := subscriptionMap.Load("vmpolicies.policypkg.tsm.tanzu.vmware.com"); ok {
 				logger.Debugf("[UpdateVMpolicyByName] %s stored in wr-cache", objToUpdate.GetName())
 				s.(subscription).WriteCacheObjects.Store(objToUpdate.GetName(), result)
 			}
 			break
+		}
+		logger.Errorf("[UpdateVMpolicyByName] Failed to patch VMpolicy %s with error: %+v", objToUpdate.GetName(), err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if !isTransientError(err) && !customerrors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		logger.Debugf("[Retry count: (%d) obj: %s ] %+v", retryCount, objToUpdate.GetName(), err)
+		if retryCount == maxRetryCount {
+			logger.Errorf("Max retry exceed on patching: %s", objToUpdate.GetName())
+			return nil, err
+		}
+		retryCount += 1
+		if sleepErr := sleepCtx(ctx, sleepTime*time.Second); sleepErr != nil {
+			return nil, sleepErr
 		}
 	}
 	logger.Debugf("[UpdateVMpolicyByName] Executed Successfully %s", objToUpdate.GetName())
