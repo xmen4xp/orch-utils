@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	types "k8s.io/apimachinery/pkg/types"
+	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/client-go/rest"
 	cache "k8s.io/client-go/tools/cache"
 	"github.com/sirupsen/logrus"
@@ -129,6 +130,35 @@ func cacheStale(crdName string, destructive bool) bool {
 
 // childListPageSize bounds each server list made in place of a cold or unsubscribed cache.
 const childListPageSize = 500
+
+// isTransientError reports whether err is one that a retry can plausibly clear: a write conflict,
+// a server-side timeout, throttling, a 5xx, or a dropped connection. Everything else (NotFound,
+// Invalid, Forbidden, ...) fails the same way every time, so retrying it only delays the caller.
+func isTransientError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.IsConflict(err) || errors.IsServerTimeout(err) || errors.IsTooManyRequests(err) || errors.IsTimeout(err) {
+		return true
+	}
+	var status errors.APIStatus
+	if customerrors.As(err, &status) && status.Status().Code >= 500 {
+		return true
+	}
+	return utilnet.IsConnectionReset(err) || utilnet.IsConnectionRefused(err) || utilnet.IsProbableEOF(err)
+}
+
+// sleepCtx sleeps for d, or returns ctx.Err() as soon as ctx is done.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
 
 // HasSynced reports whether every type this process has subscribed to has synced (see
 // <Node>Chainer.HasSynced). It is false when nothing is subscribed, so a caller that forgot to
@@ -554,7 +584,9 @@ func (group *{{$node.GroupTypeName}}) ForceRead{{$node.BaseNodeName}}ByName(ctx 
 					return nil, err
 				}
 				retryCount +=1
-				time.Sleep(sleepTime * time.Second)
+				if sleepErr := sleepCtx(ctx, sleepTime * time.Second); sleepErr != nil {
+					return nil, sleepErr
+				}
 			} else if customerrors.Is(err, context.Canceled){
 				logger.Errorf("[ForceRead{{$node.BaseNodeName}}ByName]: %+v",err)
 				return nil, context.Canceled
@@ -943,7 +975,7 @@ func (group *{{$node.GroupTypeName}}) Set{{$node.BaseNodeName}}{{$node.StatusNam
 	marshalledObj, _ := json.Marshal(&obj)
 	json.Unmarshal(marshalledObj, &mapInterface)
 
-	newCtx := context.TODO()
+	uid := objToUpdate.GetUID()
 	retryCount := 0
 	for {
 		_, err := group.client.DynamicClient.Resource(gvr).UpdateStatus(ctx, &unstructured.Unstructured{Object: mapInterface}, metav1.UpdateOptions{})
@@ -952,21 +984,43 @@ func (group *{{$node.GroupTypeName}}) Set{{$node.BaseNodeName}}{{$node.StatusNam
 			break
 		}
 
-		logger.Errorf("[Set{{$node.BaseNodeName}}{{$node.StatusName}}ByName] Updating status for {{$node.BaseNodeName}} node: %s failed with error %v. Retrying...", hashedName, err)
+		logger.Errorf("[Set{{$node.BaseNodeName}}{{$node.StatusName}}ByName] Updating status for {{$node.BaseNodeName}} node: %s failed with error %v", hashedName, err)
 
-		updatedObj, err:= group.ForceRead{{$node.BaseNodeName}}ByName(newCtx, hashedName)
-		if err == nil {
+		if errors.IsNotFound(err) {
+			return nil, fmt.Errorf("[Set{{$node.BaseNodeName}}{{$node.StatusName}}ByName] {{$node.BaseNodeName}} node %s no longer exists: %w", hashedName, err)
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if !isTransientError(err) {
+			return nil, err
+		}
+		if retryCount >= maxRetryCount1SecSleep {
+			logger.Errorf("[Set{{$node.BaseNodeName}}{{$node.StatusName}}ByName] Max retry exceeded for updating status for {{$node.BaseNodeName}} node: %s", hashedName)
+			return nil, fmt.Errorf("[Set{{$node.BaseNodeName}}{{$node.StatusName}}ByName] max retry exceeded for {{$node.BaseNodeName}} node %s: %w", hashedName, err)
+		}
+		retryCount += 1
+
+		updatedObj, readErr := group.ForceRead{{$node.BaseNodeName}}ByName(ctx, hashedName)
+		if readErr != nil {
+			if errors.IsNotFound(readErr) {
+				return nil, fmt.Errorf("[Set{{$node.BaseNodeName}}{{$node.StatusName}}ByName] {{$node.BaseNodeName}} node %s no longer exists: %w", hashedName, readErr)
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+		} else if uid != "" && updatedObj.GetUID() != uid {
+			return nil, fmt.Errorf("[Set{{$node.BaseNodeName}}{{$node.StatusName}}ByName] {{$node.BaseNodeName}} node %s was deleted and recreated: %w", hashedName,
+				errors.NewNotFound(gvr.GroupResource(), hashedName))
+		} else {
 			obj.ObjectMeta = updatedObj.ObjectMeta
 			marshalledObj, _ := json.Marshal(&obj)
 			json.Unmarshal(marshalledObj, &mapInterface)
 		}
 
-		retryCount += 1
-		if retryCount == maxRetryCount1SecSleep {
-			logger.Fatalf("[Set{{$node.BaseNodeName}}{{$node.StatusName}}ByName] Max retry exceeded for updating status for {{$node.BaseNodeName}} node: %s", hashedName)
-			return nil, err
+		if sleepErr := sleepCtx(ctx, time.Second); sleepErr != nil {
+			return nil, sleepErr
 		}
-		time.Sleep(time.Second)
 	}
 
 /*
@@ -1077,50 +1131,34 @@ func (group *{{$node.GroupTypeName}}) Update{{$node.BaseNodeName}}ByName(ctx con
 	var (
 		result *{{$node.GroupBaseImport}}
 	)
-	newCtx := context.TODO()
 	retryCount := 0
 	for {
 		result, err = group.client.baseClient.
 		{{$node.GroupTypeName}}().
-		{{$node.GroupResourceNameTitle}}().Patch(newCtx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
-		if err != nil {
-			logger.Errorf("[Update{{$node.BaseNodeName}}ByName] Failed to patch {{$node.BaseNodeName}} %s with error: %+v",objToUpdate.GetName(), err)
-			if errors.IsTimeout(err) || customerrors.Is(err, context.DeadlineExceeded){
-				logger.Debugf("[Retry count: (%d) obj: %s ] %+v",retryCount,objToUpdate.GetName(),err)
-				if retryCount == maxRetryCount {
-					logger.Errorf("Max retry exceed on patching: %s",objToUpdate.GetName())
-					logger.Debugf("Trigger {{$node.BaseNodeName}} Delete: %s",objToUpdate.GetName())
-					delErr := group.Delete{{$node.BaseNodeName}}ByName(newCtx, objToUpdate.GetName())
-					if delErr != nil {
-						logger.Debugf("Error occur while deleting {{$node.BaseNodeName}}: %s",objToUpdate.GetName())
-						return nil, delErr
-					}
-					logger.Debugf("{{$node.BaseNodeName}} deleted: %s",objToUpdate.GetName())
-					return nil, err
-				}
-				retryCount +=1
-				time.Sleep(sleepTime * time.Second)
-			} else if customerrors.Is(err, context.Canceled){
-				logger.Errorf("[Update{{$node.BaseNodeName}}ByName]: context canceled: %s",objToUpdate.GetName())
-				return nil, context.Canceled
-			} else {
-				logger.Errorf("[Update{{$node.BaseNodeName}}ByName] Object: %s unexpected error: %+v",objToUpdate.GetName(),err)
-				logger.Debugf("Trigger {{$node.BaseNodeName}} Delete: %s",objToUpdate.GetName())
-				delErr := group.Delete{{$node.BaseNodeName}}ByName(newCtx, objToUpdate.GetName())
-				if delErr != nil {
-					logger.Debugf("Error occur while deleting {{$node.BaseNodeName}}: %+v",objToUpdate.GetName())
-					return nil, delErr
-				}
-				logger.Debugf("{{$node.BaseNodeName}} Deleted: %s",objToUpdate.GetName())
-				return nil, err
-			}
-		} else {
+		{{$node.GroupResourceNameTitle}}().Patch(ctx, objToUpdate.GetName(), types.JSONPatchType, marshaled, metav1.PatchOptions{}, "")
+		if err == nil {
 			logger.Debugf("[Update{{$node.BaseNodeName}}ByName] Patch {{$node.BaseNodeName}} Success :%s",objToUpdate.GetName())
 			if s, ok := subscriptionMap.Load("{{$node.CrdName}}"); ok {
 				logger.Debugf("[Update{{$node.BaseNodeName}}ByName] %s stored in wr-cache", objToUpdate.GetName())
 				s.(subscription).WriteCacheObjects.Store(objToUpdate.GetName(), result)
 			}
 			break
+		}
+		logger.Errorf("[Update{{$node.BaseNodeName}}ByName] Failed to patch {{$node.BaseNodeName}} %s with error: %+v",objToUpdate.GetName(), err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if !isTransientError(err) && !customerrors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		logger.Debugf("[Retry count: (%d) obj: %s ] %+v",retryCount,objToUpdate.GetName(),err)
+		if retryCount == maxRetryCount {
+			logger.Errorf("Max retry exceed on patching: %s",objToUpdate.GetName())
+			return nil, err
+		}
+		retryCount +=1
+		if sleepErr := sleepCtx(ctx, sleepTime * time.Second); sleepErr != nil {
+			return nil, sleepErr
 		}
 	}
 	logger.Debugf("[Update{{$node.BaseNodeName}}ByName] Executed Successfully %s",objToUpdate.GetName())

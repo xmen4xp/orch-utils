@@ -126,6 +126,11 @@ func setOrgStatus(client *nexus_client.Clientset, displayName, hashName string,
 		UID:             getRuntimeOrgUID(client, configOrg),
 	})
 	if err != nil {
+		if nexus_client.IsNotFound(err) {
+			log.Debug().Msgf("Org %s (hashName: %s) no longer exists, skip setting OrgStatus to %v",
+				displayName, hashName, status)
+			return
+		}
 		log.Panic().Msgf("failed to set OrgStatus of %s to %v status due error: %v", hashName, status, err)
 	}
 	// Verify if the status is set as expected.
@@ -183,6 +188,11 @@ func setProjectStatus(client *nexus_client.Clientset, displayName, hashName stri
 		UID:             getRuntimeProjectUID(client, configProject),
 	})
 	if err != nil {
+		if nexus_client.IsNotFound(err) {
+			log.Debug().Msgf("Project %s (hashName: %s) no longer exists, skip setting ProjectStatus to %v",
+				displayName, hashName, status)
+			return
+		}
 		log.Panic().Msgf("failed to set ProjectStatus of %s to %s, due error: %v", hashName, status, err)
 	}
 	// Verify if the status is set as expected.
